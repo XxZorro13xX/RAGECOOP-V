@@ -1,4 +1,5 @@
 ﻿using GTA;
+using GTA.Math;
 using GTA.Native;
 using Lidgren.Network;
 using RageCoop.Client.Scripting;
@@ -39,6 +40,168 @@ namespace RageCoop.Client
         public static object ProjectilesLock = new object();
         public static object PropsLock = new object();
         public static object BlipsLock = new object();
+
+        #endregion
+
+        #region STORYSYNC V2/V3 — HOST-ONLY MISSION ENTITIES / SHARED-MISSION SHADOWING
+
+        // HONEST LIMIT — read before changing this region:
+        // Nothing in a script mod can stop the game's own mission script from
+        // starting locally on a non-host's machine. If a non-host walks into a
+        // mission trigger while a host holds the lock, their game starts the
+        // mission anyway.
+        //
+        // v2 enforcement was cleanup: mission entities on a non-host were
+        // never synced to anyone and were deleted locally.
+        //
+        // v3 (MissionGateV3) splits that into two modes. ROGUE local mission
+        // (no shared mission active, local mission running, not the host):
+        // v2 behaviour — never sync + delete locally, after the 7.5 s
+        // post-mission grace period. SHARED mission (non-host): NEVER delete
+        // — local duplicates of host-owned entities are shadowed (hidden
+        // locally, kept alive, never synced) and re-evaluated on a ~0.5 s
+        // sweep; unmatched locals stay visible and unsynced. The HOST is
+        // never gated: its mission entities sync normally.
+        // Ambient/proximity spawning is NOT touched by any of this: every
+        // player keeps spawning ambient entities around themselves.
+        //
+        // MissionGate / MissionGateV3 are written by the StorySync client
+        // (MissionGateV3.UpdateFromClient mirrors the split flags).
+        // EntityPool only reads them.
+
+        // Set once the IS_ENTITY_A_MISSION_ENTITY native has failed, so the
+        // failure is logged once instead of spamming the log every tick.
+        private static bool _missionEntityCheckFailedLogged;
+
+        /// <summary>
+        /// Returns true if the entity with this handle is a mission entity
+        /// (native IS_ENTITY_A_MISSION_ENTITY).
+        /// The pickup filters call this directly (v3: the v2 MissionActive
+        /// pre-gate is gone — one native call per newly-seen entity); the
+        /// already-synced cleanup sites pre-gate on the v3 flags first.
+        /// If the native call itself fails, logs once and returns false
+        /// (fail open — never delete something that cannot be identified).
+        /// </summary>
+        private static bool IsMissionEntity(int handle)
+        {
+            try
+            {
+                return Function.Call<bool>(Hash.IS_ENTITY_A_MISSION_ENTITY, handle);
+            }
+            catch (Exception ex)
+            {
+                if (!_missionEntityCheckFailedLogged)
+                {
+                    _missionEntityCheckFailedLogged = true;
+                    Main.Logger?.Warning($"[StorySync] IS_ENTITY_A_MISSION_ENTITY check failed ({ex.GetType().Name}); treating entities as non-mission (fail open).");
+                }
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// StorySync v3: is this client the mission host by either gate flag?
+        /// The v2 flag (MissionGate.IsMissionHost) is wired by MissionSyncClient
+        /// today; the v3 flag (MissionGateV3.IsMissionHost) is set by the same
+        /// _amMissionHost source once the §3c wiring lands. Either true means
+        /// host — and the host is never gated (design §6: "the host is never
+        /// gated"). The OR keeps host sync working even if the v3 wiring is
+        /// applied after this file.
+        /// </summary>
+        private static bool IsMissionHostByEitherGate
+        {
+            get { return MissionGate.IsMissionHost || MissionGateV3.IsMissionHost; }
+        }
+
+        /// <summary>
+        /// StorySync v3 helper — build host-owned remote snapshots for the
+        /// shadow matcher (patch note §2b). This is the only place that can
+        /// read the internal fields — SyncedEntity.Model / .Position /
+        /// .Heading / .Quaternion are internal to this assembly.
+        ///
+        /// Model-known test (settled against Receive.cs, NOT guessed):
+        /// SyncedEntity.Model (SyncedEntity.cs:88) is an internal auto-property
+        /// with no initializer, so it is null until assigned. The ONLY
+        /// assignment in the client is in Receive.PedSync / Receive.VehicleSync
+        /// (Receive.cs:349 / :389), inside the IsFullSync branch, together with
+        /// LastFullSynced = Main.Ticked. So Model == null is exactly "no full
+        /// sync yet" — a direct null test, no LastFullSynced == 0 proxy (that
+        /// proxy would misread a first full sync landing on tick 0, when
+        /// LastFullSynced is set to Main.Ticked == 0 while Model is non-null).
+        /// A null model means "defer, don't decide" (MissionGateV3.TryMatch).
+        /// </summary>
+        private static List<MissionGateV3.RemoteSnapshot> BuildHostRemoteSnapshots(bool isPed)
+        {
+            var list = new List<MissionGateV3.RemoteSnapshot>();
+            int hostId = MissionGateV3.MissionHostPlayerId;
+            if (hostId == 0) return list;
+            if (isPed)
+            {
+                foreach (SyncedPed c in PedsByID.Values.ToArray())
+                {
+                    if (c.OwnerID != hostId || c.IsPlayer) continue;
+                    list.Add(new MissionGateV3.RemoteSnapshot
+                    {
+                        Id = c.ID,
+                        ModelHash = c.Model == null ? (int?)null : c.Model.Hash,
+                        Position = c.Position,
+                        Heading = c.Heading,
+                        IsPed = true,
+                        IsPlayer = false
+                    });
+                }
+            }
+            else
+            {
+                foreach (SyncedVehicle v in VehiclesByID.Values.ToArray())
+                {
+                    if (v.OwnerID != hostId) continue;
+                    list.Add(new MissionGateV3.RemoteSnapshot
+                    {
+                        Id = v.ID,
+                        ModelHash = v.Model == null ? (int?)null : v.Model.Hash,
+                        Position = v.Position,
+                        Heading = HeadingFromQuaternion(v.Quaternion),
+                        IsPed = false,
+                        IsPlayer = false
+                    });
+                }
+            }
+            return list;
+        }
+
+        /// <summary>
+        /// StorySync v3: heading (degrees, GTA convention) for a synced
+        /// vehicle, derived from its synced quaternion.
+        ///
+        /// Settled against the real code — the patch note's premise is wrong:
+        /// SyncedVehicle.Update() NEVER turns the synced rotation into a
+        /// heading float. It applies the Quaternion directly to the local
+        /// vehicle (SyncedVehicle.cs:276, :287, :337) and the only
+        /// rotation-to-degrees code in the file is GetCalibrationRotation()
+        /// (:295-296), which yields euler angles for a rotation-velocity
+        /// calibration, not a heading. The vehicle packet carries a Quaternion
+        /// only (Send.cs:128, Receive.cs:375) and SyncedVehicle has no Heading
+        /// field, so no existing heading derivation could be copied.
+        ///
+        /// Derivation used instead, from in-repo primitives only: the synced
+        /// forward vector is Quaternion * Vector3.RelativeFront (the same
+        /// rotation application GetCalibrationRotation uses at :295).
+        /// GTA heading is 0 = +Y (north), 90 = +X (east), increasing
+        /// clockwise, so heading = atan2(fwd.X, fwd.Y) in degrees, normalised
+        /// to [0, 360). NEEDS-WINDOWS-TEST: a convention error here can only
+        /// ever yield NoMatch (visible, unsynced — never a wrong delete), but
+        /// it would silently disable vehicle matching, so verify a vehicle
+        /// match on Windows.
+        /// </summary>
+        private static float HeadingFromQuaternion(Quaternion q)
+        {
+            Vector3 fwd = q * Vector3.RelativeFront;
+            if (fwd.Length() < 0.001f) { return 0f; }
+            float heading = (float)(Math.Atan2(fwd.X, fwd.Y) * (180.0 / Math.PI));
+            if (heading < 0f) { heading += 360f; }
+            return heading;
+        }
 
         #endregion
         public static void Cleanup(bool keepPlayer = true, bool keepMine = true)
@@ -371,6 +534,48 @@ namespace RageCoop.Client
                 {
                     if (!PedsByHandle.ContainsKey(p.Handle) && p != Game.Player.Character && !mainCharacters.Contains((PedHash)p.Model.Hash))
                     {
+                        // StorySync v3: mission peds are never synced by a non-host.
+                        // Shared mode — match-and-shadow, never delete. Rogue mode —
+                        // v2 behaviour: never sync + delete (after the grace period).
+                        // The host is never gated (design §6): its mission peds fall
+                        // through to Add() and sync normally. Ambient peds are
+                        // untouched. The player character and main-character models
+                        // are already excluded by the check above.
+                        // NOTE (deviation from the patch note's §2b snippet, which
+                        // omits the host guard): without !IsMissionHost here, the
+                        // host's own mission peds would hit the trailing `continue`
+                        // and never sync — the ghost-mode host would be invisible.
+                        if (!IsMissionHostByEitherGate && IsMissionEntity(p.Handle))
+                        {
+                            if (MissionGateV3.SharedMissionActive && !MissionGateV3.IsMissionHost)
+                            {
+                                var local = new MissionGateV3.LocalCandidate
+                                {
+                                    Handle = p.Handle,
+                                    ModelHash = p.Model.Hash,
+                                    Position = p.Position,
+                                    Heading = p.Heading,
+                                    IsPed = true
+                                };
+                                var remotes = BuildHostRemoteSnapshots(isPed: true);
+                                MissionGateV3.TryShadowAtPickup(local, p, remotes);
+                                continue; // never sync a mission entity as a non-host
+                            }
+                            if (MissionGateV3.IsDeleteAllowed((int)Game.GameTime))
+                            {
+                                try
+                                {
+                                    p.Delete();
+                                }
+                                catch (Exception)
+                                {
+                                    // Delete failed: still do not sync this mission ped.
+                                    // The pickup loop retries the delete on the next tick.
+                                }
+                                continue;
+                            }
+                            continue; // delete not allowed (grace period): don't sync, don't delete
+                        }
                         if (PedsByID.Count(x => x.Value.IsLocal) > Main.Settings.WorldPedSoftLimit)
                         {
                             if (p.PopulationType == EntityPopulationType.RandomAmbient && !p.IsInVehicle())
@@ -403,6 +608,48 @@ namespace RageCoop.Client
                     {
                         RemovePed(c.ID, "non-existent");
                         continue;
+                    }
+
+                    // StorySync v3: drop local mission peds that were synced BEFORE the
+                    // lock started (the pickup filter above only catches new ones).
+                    // Remote (non-local) entities are untouched — only our own.
+                    // The local player ped is excluded: the game's own mission scripts
+                    // commonly flag the player character as a mission entity, and
+                    // deleting the player would break the game, not the mission.
+                    // In shared mode (or the grace period) NEVER delete: pre-lock
+                    // locals are LEFT SYNCING (DETACH-GAP, design §3.3 — a minor
+                    // duplication leak) rather than deleted.
+                    // NOTE (deviation from the patch note's §2c snippet, whose
+                    // trailing `continue` sits outside the delete branch): an
+                    // unconditional `continue` here would skip the outgoing sync
+                    // below for every local mission entity — including the HOST's
+                    // own mission peds, which must sync — and would contradict
+                    // the snippet's own "LEFT SYNCING" comment and design §3.3.
+                    // The `continue` therefore lives inside the delete branch
+                    // only; every other case falls through to normal sync.
+                    // The v3-fields pre-gate is a cheap perf guard only (the
+                    // native is never called when no mission is active): when
+                    // both are false IsDeleteAllowed is false anyway, so the
+                    // fall-through outcome is identical with or without it.
+                    if (c.IsLocal && !c.IsPlayer
+                        && (MissionGateV3.SharedMissionActive || MissionGateV3.LocalMissionActive)
+                        && c.MainPed != null && IsMissionEntity(c.MainPed.Handle))
+                    {
+                        if (MissionGateV3.IsDeleteAllowed((int)Game.GameTime))
+                        {
+                            try
+                            {
+                                // RemovePed also deletes the ped locally.
+                                RemovePed(c.ID, "MissionGate");
+                            }
+                            catch (Exception)
+                            {
+                                // Never throw from the EntityPool tick; retried next tick.
+                            }
+                            continue;
+                        }
+                        // else: shared mode or grace period — leave it alone entirely
+                        // (keep syncing); fall through to the outgoing sync below.
                     }
 
                     // Outgoing sync
@@ -446,6 +693,64 @@ namespace RageCoop.Client
                 {
                     if (!VehiclesByHandle.ContainsKey(veh.Handle))
                     {
+                        // StorySync v3: mission vehicles are never synced by a non-host.
+                        // Shared mode — match-and-shadow, never delete. Rogue mode —
+                        // v2 behaviour: never sync + delete (after the grace period),
+                        // with still-synced occupants removed first. The host is never
+                        // gated (design §6): its mission vehicles fall through to
+                        // Add() and sync normally. Ambient / parked vehicles are
+                        // untouched. (Host guard: see the note on the ped pickup
+                        // filter above — the patch note's §2b snippet omits it.)
+                        if (!IsMissionHostByEitherGate && IsMissionEntity(veh.Handle))
+                        {
+                            if (MissionGateV3.SharedMissionActive && !MissionGateV3.IsMissionHost)
+                            {
+                                var local = new MissionGateV3.LocalCandidate
+                                {
+                                    Handle = veh.Handle,
+                                    ModelHash = veh.Model.Hash,
+                                    Position = veh.Position,
+                                    Heading = veh.Heading,
+                                    IsPed = false
+                                };
+                                var remotes = BuildHostRemoteSnapshots(isPed: false);
+                                MissionGateV3.TryShadowAtPickup(local, veh, remotes);
+                                continue; // never sync a mission entity as a non-host
+                            }
+                            if (MissionGateV3.IsDeleteAllowed((int)Game.GameTime))
+                            {
+                                // The ped pickup loop runs before this loop in the tick, so
+                                // mission-ped occupants are usually already gone. Remove any
+                                // still-synced occupants first so no synced ped is left
+                                // dangling after its vehicle is deleted. Unsynced occupants
+                                // are left alone (the ped loop owns them).
+                                foreach (Ped occupant in veh.Occupants)
+                                {
+                                    try
+                                    {
+                                        SyncedPed syncedOccupant = GetPedByHandle(occupant.Handle);
+                                        if (syncedOccupant != null)
+                                        {
+                                            RemovePed(syncedOccupant.ID, "MissionGateVehicle");
+                                        }
+                                    }
+                                    catch (Exception)
+                                    {
+                                        // Never throw from the EntityPool tick.
+                                    }
+                                }
+                                try
+                                {
+                                    veh.Delete();
+                                }
+                                catch (Exception)
+                                {
+                                    // Delete failed: still do not sync this mission vehicle.
+                                }
+                                continue;
+                            }
+                            continue; // delete not allowed (grace period): don't sync, don't delete
+                        }
                         if (VehiclesByID.Count(x => x.Value.IsLocal) > Main.Settings.WorldVehicleSoftLimit)
                         {
                             if (veh.PopulationType == EntityPopulationType.RandomAmbient || veh.PopulationType == EntityPopulationType.RandomParked)
@@ -486,6 +791,52 @@ namespace RageCoop.Client
                         RemoveVehicle(v.ID, "non-existent");
                         continue;
                     }
+                    // StorySync v3: drop local mission vehicles that were synced BEFORE
+                    // the lock started (the pickup filter above only catches new ones).
+                    // Remote (non-local) entities are untouched — only our own.
+                    // In shared mode (or the grace period) NEVER delete: pre-lock
+                    // locals are LEFT SYNCING (DETACH-GAP, design §3.3) rather than
+                    // deleted. Same `continue` correction as the ped cleanup above:
+                    // it lives inside the delete branch only, so the host's own
+                    // mission vehicles and shared-mode pre-lock locals fall through
+                    // to normal sync. Same v3-fields perf pre-gate (outcome
+                    // identical with or without it — see the ped cleanup note).
+                    if (v.IsLocal
+                        && (MissionGateV3.SharedMissionActive || MissionGateV3.LocalMissionActive)
+                        && v.MainVehicle != null && IsMissionEntity(v.MainVehicle.Handle))
+                    {
+                        if (MissionGateV3.IsDeleteAllowed((int)Game.GameTime))
+                        {
+                            // Remove still-synced occupants first, as in the pickup filter.
+                            foreach (Ped occupant in v.MainVehicle.Occupants)
+                            {
+                                try
+                                {
+                                    SyncedPed syncedOccupant = GetPedByHandle(occupant.Handle);
+                                    if (syncedOccupant != null)
+                                    {
+                                        RemovePed(syncedOccupant.ID, "MissionGateVehicle");
+                                    }
+                                }
+                                catch (Exception)
+                                {
+                                    // Never throw from the EntityPool tick.
+                                }
+                            }
+                            try
+                            {
+                                // RemoveVehicle also deletes the vehicle locally.
+                                RemoveVehicle(v.ID, "MissionGate");
+                            }
+                            catch (Exception)
+                            {
+                                // Never throw from the EntityPool tick; retried next tick.
+                            }
+                            continue;
+                        }
+                        // else: shared mode or grace period — leave it alone entirely
+                        // (keep syncing); fall through to the outgoing sync below.
+                    }
                     if (check)
                     {
                         v.SetUpFixedData();
@@ -512,6 +863,41 @@ namespace RageCoop.Client
                 Debug.TimeStamps[TimeStamp.VehicleTotal]=PerfCounter.ElapsedTicks;
 #endif
             }
+
+            // StorySync v3 (§2d): ~0.5 s shadow sweep while a shared mission is
+            // active and this client is not the host. Throttled with Main.Ticked
+            // (every 30 ticks ≈ 0.5 s at 60 FPS, same pattern as the `check`
+            // above) — the set is mission-flagged entities only, so it stays
+            // cheap. The live-entity map is built from the allPeds / allVehicles
+            // arrays already fetched this tick — World.GetAllPeds() is NOT
+            // called again. The sweep never deletes anything; it re-validates
+            // shadows and re-runs matching for unmatched locals as host remotes
+            // arrive / full-sync models land. Wrapped so a failure (e.g. a
+            // concurrent pool mutation during the snapshot ToArray) never
+            // breaks the EntityPool tick; the next sweep retries.
+            if (MissionGateV3.SharedMissionActive && !MissionGateV3.IsMissionHost && Main.Ticked % 30 == 0)
+            {
+                try
+                {
+                    var remotes = BuildHostRemoteSnapshots(isPed: true)
+                        .Concat(BuildHostRemoteSnapshots(isPed: false)).ToList();
+                    var liveEntitiesByHandle = new Dictionary<int, Entity>();
+                    foreach (Ped p in allPeds)
+                    {
+                        if (p != null) { liveEntitiesByHandle[p.Handle] = p; }
+                    }
+                    foreach (Vehicle veh in allVehicles)
+                    {
+                        if (veh != null) { liveEntitiesByHandle[veh.Handle] = veh; }
+                    }
+                    MissionGateV3.Sweep(remotes, liveEntitiesByHandle, (int)Game.GameTime);
+                }
+                catch (Exception)
+                {
+                    // Never throw from the EntityPool tick; retried next sweep.
+                }
+            }
+
             Networking.Peer.FlushSendQueue();
         }
 

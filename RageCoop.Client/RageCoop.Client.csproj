@@ -32,6 +32,8 @@
     <Compile Include="Debug.cs" />
     <Compile Include="DevTools\DevTool.cs" />
     <Compile Include="Main.cs" />
+    <Compile Include="MissionGate.cs" />
+    <Compile Include="MissionGateV3.cs" />
     <Compile Include="Menus\CoopMenu.cs" />
     <Compile Include="Menus\Sub\DebugMenu.cs" />
     <Compile Include="Menus\Sub\DevToolMenu.cs" />

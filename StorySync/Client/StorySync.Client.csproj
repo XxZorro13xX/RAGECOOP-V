@@ -17,8 +17,10 @@
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <!-- Files are listed explicitly below (incl. the linked Shared file),
          so turn off the SDK's default *.cs glob — otherwise
-         MissionSyncClient.cs is counted twice (NETSDK1022). This also
-         keeps CutsceneWatcher.cs out of the build (prototype, not wired in). -->
+         MissionSyncClient.cs is counted twice (NETSDK1022).
+         CutsceneWatcher.cs / CutsceneSync.cs are wired in by the v2
+         cutscene broadcast (see Client/CutsceneSync.cs); V2-Prototype
+         files are still NOT listed. -->
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <LangVersion>7.3</LangVersion>
     <!-- Override on the command line if your clone lives elsewhere:
@@ -28,7 +30,18 @@
 
   <ItemGroup>
     <Compile Include="MissionSyncClient.cs" />
+    <Compile Include="CutsceneWatcher.cs" />
+    <Compile Include="CutsceneSync.cs" />
+    <Compile Include="SpawnParking.cs" />
+    <!-- v3: shared-mission teammate + cosmetic completion push. Do NOT
+         add MissionGateV3.cs here — it is compiled into RageCoop.Client.dll
+         (see EntityPool-v3-PATCH-NOTE.md §1); adding it here would create
+         a second MissionGateV3 type and the gate would silently not work. -->
+    <Compile Include="SharedMissionClient.cs" />
+    <Compile Include="CompletionPush.cs" />
     <Compile Include="..\Shared\StorySyncEvents.cs" Link="StorySyncEvents.cs" />
+    <Compile Include="..\Shared\CutsceneMap.cs" Link="CutsceneMap.cs" />
+    <Compile Include="..\Shared\MissionScripts.cs" Link="MissionScripts.cs" />
   </ItemGroup>
 
   <ItemGroup>

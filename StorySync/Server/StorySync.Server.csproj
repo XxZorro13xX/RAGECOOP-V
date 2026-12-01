@@ -27,7 +27,13 @@
 
   <ItemGroup>
     <Compile Include="MissionSyncServer.cs" />
+    <Compile Include="CutsceneRelay.cs" />
     <Compile Include="..\Shared\StorySyncEvents.cs" Link="StorySyncEvents.cs" />
+    <!-- v3: MissionScripts.cs is deliberately NOT linked here — the
+         server stores and relays mission identity as opaque values and
+         never validates mission ids (see EntityPool-v3-PATCH-NOTE.md
+         §5). StorySyncEvents.cs (already linked) carries the v3
+         constants (MissionIdUnknown, PassedUnknown, ...). -->
   </ItemGroup>
 
   <ItemGroup>

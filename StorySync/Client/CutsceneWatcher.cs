@@ -1,11 +1,15 @@
 // StorySync — CutsceneWatcher (memory-reader prototype).
 //
-// PROTOTYPE ONLY: NOT wired into StorySync.sln / the .csproj files
-// yet, and NOT tested in-game. This VM has no dotnet and no GTA V.
-// Do not wire it in until the test in CUTSCENE-WATCHER.md has been
-// run on Windows, Legacy. Wiring is one line in
-// Client/StorySync.Client.csproj plus two lines in
-// MissionSyncClient.cs — see CUTSCENE-WATCHER.md.
+// v2: owned by Client/CutsceneSync.cs, which constructs one instance
+// (same log delegate / username provider, SendToServer = true) and
+// calls Tick() from MissionSyncClient.OnTick. The watcher detects
+// cutscene start/end edges, reads the name from memory when the
+// pattern is verified, and reports CutsceneDetected / CutsceneSkipped
+// to the server (handlers in Server/CutsceneRelay.cs).
+//
+// NOT tested in-game yet. This VM has no dotnet and no GTA V. The
+// solo test in CUTSCENE-WATCHER.md still applies on Windows, Legacy
+// — run it before trusting the name read or the server reports.
 //
 // What it does:
 //   Polls GTA.Game.IsCutsceneActive on the script thread (the same
@@ -52,8 +56,10 @@
 //     candidate name is validated (a-z, 0-9, underscore only) —
 //     garbage from a wrong address is rejected, never logged as
 //     a real cutscene name.
-//   - Server send is OFF by default. The server has no handler
-//     for CutsceneDetected yet; see the event note below.
+//   - Server send is ON by default (v2). The server handler lives
+//     in Server/CutsceneRelay.cs and only honors the session host's
+//     reports, so a non-host client sending is harmless. The mission
+//     lock does not depend on these events in any way.
 //
 // Threading: Tick() must be called from the script thread (from
 //   MissionSyncClient.OnTick). GTA natives and
@@ -66,7 +72,6 @@ using GTA;
 using GTA.Math;
 using GTA.Native;
 using RageCoop.Client.Scripting;
-using RageCoop.Core.Scripting;
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -128,20 +133,56 @@ namespace StorySync.Client
         public const string LogFileName = "Scripts\\RageCoop\\StorySync-Cutscene.log";
 
         // ------------------------------------------------------------------
-        // Server event (NOT wired up yet — log-only by default).
+        // Server events (v2 — names/payloads in Shared/StorySyncEvents.cs).
         // ------------------------------------------------------------------
-        // Event name reserved for the future server handler:
-        //   "StorySync.CutsceneDetected"
-        //   payload: (string username, string cutsceneName, int totalDurationMs)
-        //   totalDurationMs is -1 when the total duration native
-        //   could not be read. Do NOT add this to
-        //   Shared/StorySyncEvents.cs or turn SendToServer on until
-        //   the server has a handler that does something with it;
-        //   the hash is defined here so the client side is ready.
-        //   Sending is off by default and never breaks v1: the
-        //   mission lock does not depend on this event in any way.
-        public const string CutsceneDetectedName = "StorySync.CutsceneDetected";
-        public static readonly int CutsceneDetected = CustomEvents.Hash(CutsceneDetectedName);
+        // CutsceneDetected: (string username, string cutsceneName,
+        //   string protagonist, int totalDurationMs,
+        //   float originX, float originY, float originZ)
+        //   totalDurationMs is -1 when the total-duration native could
+        //   not be read. protagonist is "Franklin" / "Michael" /
+        //   "Trevor" ("" when the ped model is none of those), resolved
+        //   by CutsceneSync.ResolveCurrentProtagonist(). origin is the
+        //   player's position at cutscene start. The server only honors
+        //   the session host's reports.
+        // CutsceneSkipped: (string username, string cutsceneName)
+        //   Sent when a cutscene this client reported ends with
+        //   skipped=true. The server relays it only for the host.
+        //
+        // The watcher also exposes the start edge to CutsceneSync
+        // (CutsceneStarted event below) so the sync layer can count
+        // starts per mission session and run the static-map fallback
+        // when this watcher cannot name the scene (native-only mode).
+
+        /// <summary>
+        /// Fired on every cutscene start edge (script thread), with the
+        /// detected name, or null when the name is unknown at start
+        /// (native-only mode, or the memory reader has not resolved it
+        /// yet). CutsceneSync subscribes to this.
+        /// </summary>
+        public event Action<string> CutsceneStarted;
+
+        /// <summary>Player position recorded at the current/last cutscene start.</summary>
+        public Vector3 StartedPosition
+        {
+            get { return _startedPosition; }
+        }
+
+        /// <summary>Total duration (ms) of the current/last cutscene, or -1 if unknown.</summary>
+        public int LastTotalDurationMs
+        {
+            get { return _lastTotalDurationMs; }
+        }
+
+        /// <summary>
+        /// Call after sending a CutsceneDetected for the current scene
+        /// from outside the watcher (CutsceneSync's map fallback). Lets
+        /// the watcher know this scene was reported, so a later skip of
+        /// the same scene is also reported (CutsceneSkipped).
+        /// </summary>
+        public void MarkReported()
+        {
+            _reportedThisScene = true;
+        }
 
         private readonly Action<string> _log;
         private readonly Func<string> _usernameProvider;
@@ -155,6 +196,7 @@ namespace StorySync.Client
         private bool _wasInCutscene;
         private string _lastName; // null while the name is still resolving
         private bool _namePending;
+        private bool _reportedThisScene; // CutsceneDetected was sent for this scene
         private int _startedGameTime;
         private int _startedCutsceneTimeMs;
         private int _lastCutsceneTimeMs;
@@ -175,10 +217,11 @@ namespace StorySync.Client
         }
 
         /// <summary>
-        /// Send CutsceneDetected to the server. Default false.
-        /// Only set true after the server handler exists.
+        /// Send CutsceneDetected to the server. Default true (v2 — the
+        /// server handler exists in Server/CutsceneRelay.cs). The
+        /// server only honors the session host's reports.
         /// </summary>
-        public bool SendToServer { get; set; }
+        public bool SendToServer { get; set; } = true;
 
         public CutsceneWatcher(Action<string> log, Func<string> usernameProvider)
         {
@@ -308,6 +351,7 @@ namespace StorySync.Client
             _wasSkipped = ReadWasSkipped();
             _lastName = null;
             _namePending = false;
+            _reportedThisScene = false;
 
             try
             {
@@ -361,6 +405,23 @@ namespace StorySync.Client
                 Log(line);
                 Notify("~y~Cutscene detected ~s~(name unknown — memory reader disabled)");
             }
+
+            // Tell CutsceneSync about the start edge (name, or null when
+            // unknown). It counts starts per mission session and, in
+            // native-only mode, runs the static-map fallback and sends
+            // CutsceneDetected itself. A throwing subscriber must not
+            // break the watcher.
+            try
+            {
+                if (CutsceneStarted != null)
+                {
+                    CutsceneStarted(name);
+                }
+            }
+            catch (Exception ex)
+            {
+                LogOnce("startevent", "CutsceneWatcher: CutsceneStarted subscriber failed: " + ex.Message);
+            }
         }
 
         private void OnCutsceneEnded()
@@ -382,10 +443,25 @@ namespace StorySync.Client
                 + " startedPos=" + _startedPosition;
             Log(line);
 
+            // A skip of a scene we reported is reported too, so the
+            // server can relay it and every client stops together.
+            // Only for scenes we actually reported (named send, or a
+            // fallback send CutsceneSync marked via MarkReported):
+            // a non-host's local skip must not produce a relayable
+            // event for a scene nobody else is playing, and an
+            // unreported scene has no server-side broadcast to stop.
+            // The server still filters by session host, so a non-host
+            // skip sent here is dropped there.
+            if (_wasSkipped && _reportedThisScene)
+            {
+                SendSkipped(_lastName);
+            }
+
             _lastName = null;
             _namePending = false;
             _wasSkipped = false;
             _lastTotalDurationMs = -1;
+            _reportedThisScene = false;
         }
 
         // ------------------------------------------------------------------
@@ -581,11 +657,42 @@ namespace StorySync.Client
                 {
                     username = "";
                 }
-                API.SendCustomEvent(CutsceneDetected, username ?? "", cutsceneName, totalDurationMs);
+                string protagonist = CutsceneSync.ResolveCurrentProtagonist();
+                Vector3 origin = _startedPosition;
+                API.SendCustomEvent(StorySyncEvents.CutsceneDetected,
+                    username ?? "", cutsceneName, protagonist ?? "", totalDurationMs,
+                    origin.X, origin.Y, origin.Z);
+                _reportedThisScene = true;
             }
             catch (Exception ex)
             {
                 LogOnce("send", "CutsceneWatcher: sending CutsceneDetected failed: " + ex.Message);
+            }
+        }
+
+        private void SendSkipped(string cutsceneName)
+        {
+            if (!SendToServer)
+            {
+                return;
+            }
+            try
+            {
+                string username = "";
+                try
+                {
+                    username = _usernameProvider != null ? _usernameProvider() : "";
+                }
+                catch (Exception)
+                {
+                    username = "";
+                }
+                API.SendCustomEvent(StorySyncEvents.CutsceneSkipped,
+                    username ?? "", cutsceneName ?? "");
+            }
+            catch (Exception ex)
+            {
+                LogOnce("sendskip", "CutsceneWatcher: sending CutsceneSkipped failed: " + ex.Message);
             }
         }
 

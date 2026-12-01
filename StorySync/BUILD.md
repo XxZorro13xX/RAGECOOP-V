@@ -1,11 +1,23 @@
 # Building StorySync
 
-## Do not build here
+## Building on this Linux VM (partial — v2, Dec 2026)
 
-This Linux VM has **no `dotnet`**, and the client project targets
-**net48 (Windows-only)**. Do not try to build on this machine.
-Build on **Windows** (Visual Studio 2022 or the **.NET 10 SDK** — do not install the .NET 6 SDK, it is end-of-support), or via
-the RAGECOOP repo's GitHub Actions `windows-latest` workflow.
+`.NET 10 SDK 10.0.404` is installed at `~/.dotnet`. The **server
+builds and smoke-tests here**: `dotnet build
+Server/StorySync.Server.csproj -c Release` (0 errors), and the real
+server runs with the StorySync resource loaded. The **client does
+not fully build here** — `RageCoop.Client.dll` itself cannot be
+built on Linux (it needs NuGet packages + Fody) — but the StorySync
+client files were compile-checked here with `dotnet build` targeting
+net48 against the real `ScriptHookVDotNet3.dll` (3.7.0.188) and the
+real built `RageCoop.Core.dll`, using a stub for the
+`RageCoop.Client` API surface (signatures copied from the real
+source). See the README "Verification status" section for exactly
+what that proves and what it does not. The full client build and
+any in-game test still need **Windows** (Visual Studio 2022 or the
+**.NET 10 SDK** — do not install the .NET 6 SDK, it is
+end-of-support), or the RAGECOOP repo's GitHub Actions
+`windows-latest` workflow.
 
 ## Prerequisites (Windows)
 

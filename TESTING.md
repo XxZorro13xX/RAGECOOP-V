@@ -12,8 +12,11 @@ Your local clone is behind `main`. Before building anything locally:
 git pull
 ```
 
-Recent commits you need: `00928f1` (StorySync `using` fix) and
-`3b7cc76` (server retargeted `net6.0` → `net10.0`).
+Fork head is `1cbdd03` (Nov 30, 2026). **StorySync v2 is not pushed
+yet** — it lives in `~/workspace/ragecoop-fork/StorySync/` (host
+role, host cutscene broadcast, host-only mission entities,
+join-spawn parking) and goes out in the next release zip once
+pushed with approval. Until then, the release zip below is v1.
 
 ## 1. Prerequisites (verified)
 
@@ -21,18 +24,26 @@ Recent commits you need: `00928f1` (StorySync `using` fix) and
 |---|---|
 | Game | Legacy `VER_1_0_3889_0` (check `GTA5.exe` → Properties → Details) |
 | ScriptHookV | v3889.0 / 1158.13 (15 Jul 2026) — must match the game build |
-| ScriptHookVDotNet | **3.7.0-nightly .206** (console showed `3.7.0.206` on a clean load). Stable 3.6.0 breaks on game 3258+ |
+| ScriptHookVDotNet | **3.7.0-nightly .188 — the version that works on the test rig.** The .206 loader crashes at startup (log ends at launching `main()` for `ScriptHookVDotNet-Loader.asi`, Scripts empty, Nov 28). Stable 3.6.0 breaks on game 3258+ |
 | LemonUI SHVDN3 | 2.2.0.0 |
 | .NET Framework | 4.8 Developer Pack installed (client is net48) |
 | .NET SDK | 10.0.404 (server is net10.0 since `3b7cc76`; the .NET 6 runtime is end-of-support and missing from the Actions runner) |
-| `ScriptHookVDotNet.ini` | `ScriptTimeoutThreshold=15000` |
+| `ScriptHookVDotNet.ini` | `ScriptTimeoutThreshold=15000` — the .188 zip's stock `.ini` has 5000, set it back after a manual .188 swap |
 
 **Double-loader trap (bit us on 2026-11-21):** `ScriptHookVDotNet.asi`
 (old name) and `ScriptHookVDotNet-Loader.asi` (new name) must not both
 be in the GTA folder. Having both loads SHVDN twice and every
 RAGECOOP script fails with `NullReferenceException` at
-`GTA.Script..ctor()` line 41, plus garbled console text. Delete the
-old `ScriptHookVDotNet.asi`, keep the Loader one.
+`GTA.Script..ctor()` line 41, plus garbled console text. Which one to
+keep depends on the version: **.188 keeps `ScriptHookVDotNet.asi`
+(delete any `ScriptHookVDotNet-Loader.asi`)**; .206 keeps the Loader
+one (delete the old `.asi`). The installer still downloads the
+latest nightly (.206) — until the pin to .188 is pushed, do the
+.188 swap by hand: delete ALL SHVDN files (including a leftover
+.206 `ScriptHookVDotNet.dll` — mixing .206 core with .188 is
+forbidden by SHVDN's FAQ), then copy the .188 zip's
+`ScriptHookVDotNet3.dll` + `ScriptHookVDotNet.asi` into the game
+folder.
 
 ## 2. Build to test — use the release zip, don't build locally
 
@@ -78,69 +89,108 @@ Central Directory record could not be found" because dev-c.com redirects
 hotlinked downloads to its homepage — the installer now sends the right
 Referer and checks the download is a real zip before extracting.
 
-## 3. Test A — solo smoke test
+## 3. Test A — solo smoke test (v2)
 
 - [ ] Start the server (`RageCoop.Server.exe`). Log shows
-      `StorySync server loaded: mission lock ready.`
+      `StorySync server loaded: mission lock ready (v2: session host = first player to connect). Use /mission status.`
+      and `StorySync: cutscene broadcast handlers registered.`
 - [ ] Launch GTA V story mode, press **F9**, connect to
       `127.0.0.1:4499`.
 - [ ] Welcome message appears; F9 menu opens.
-- [ ] Run `/mission` → "no mission in progress".
+- [ ] You are the session host (first to connect). Run `/host` →
+      you. Run `/mission` → "no mission in progress".
+- [ ] Your car is parked on the street in front of the house, not
+      on top of the spawn point.
 - [ ] Walk into the Franklin intro trigger. You see
-      "You are the mission host." Finish or fail it; both players
-      (just you, here) see "Mission ended". `/mission` → no mission
-      in progress.
+      "You are the mission host." Finish or fail it; you see
+      "Mission ended". `/mission` → no mission in progress.
 
-## 4. Test B — two-player mission lock
+## 4. Test B — two-player v2 (host role, mission entities, parking)
 
 Both players on identical builds (same game build, SHV, SHVDN
-nightly, LemonUI, release zip). Do these in order.
+**.188**, LemonUI, release zip). Do these in order. **A connects
+first (A is host); B second.**
 
-- [ ] **B1 Connect:** both join, both see each other in the world and
-      in the player list. Server log shows `StorySync server loaded`.
-- [ ] **B2 Status:** either player runs `/mission` → "no mission in
+- [ ] **B1 Connect + host:** both join, both see each other in the
+      world and in the player list. A sees "You are the session
+      host". Both run `/host` → A. Server log shows the v2 load line.
+- [ ] **B2 Parking:** after spawning at the house, A's car and B's
+      car are on the street in front in different spots — not
+      stacked on each other or on the host. (Switch protagonist
+      and re-check: Franklin, Michael, and Trevor each park at
+      their own house's street.)
+- [ ] **B3 Status:** either player runs `/mission` → "no mission in
       progress".
-- [ ] **B3 Franklin intro:** Player A (Franklin) walks into the first
+- [ ] **B4 Host trigger:** A (Franklin) walks into the first
       mission trigger. A sees "You are the mission host." B sees
       "[A] started a mission. Don't trigger one."
-- [ ] **B4 Second player joins:** B drives to A, fights / drives
+- [ ] **B5 Second player joins:** B drives to A, fights / drives
       along. No duplicated mission peds or vehicles. B runs
-      `/mission` → host is A.
-- [ ] **B5 Mission fail:** fail the mission on purpose. Both see
+      `/mission` → host is A. Drive away from A: ambient peds and
+      vehicles still spawn around B normally — the world around B
+      must NOT be empty (ambient spawning stays distributed).
+- [ ] **B6 Mission fail:** fail the mission on purpose. Both see
       "Mission ended (ended). You can start a mission now."
       `/mission` → "no mission in progress", last mission shows A.
-- [ ] **B6 Retry:** A restarts the mission, completes it. B sees the
+- [ ] **B7 Retry:** A restarts the mission, completes it. B sees the
       lock the whole time and never triggers a second copy.
-- [ ] **B7 Denied path (known weak spot):** while A is in a mission,
-      B deliberately walks into a *different* mission trigger. B
-      should get "denied" — and if B's mission actually started
-      locally, the warning that it may duplicate. This is the known
-      limit (coordination, not enforcement), not a pass/fail of the
-      lock — note what actually happened.
-- [ ] **B8 Host disconnect:** while A hosts a mission, A Alt-F4s.
-      If B is also in a mission, B becomes host ("You are now the
-      mission host"). Otherwise everyone sees "Mission ended
-      (host-left)" and the lock clears.
-- [ ] **B9 Late join:** C joins mid-mission. C immediately sees
-      "[A] is already in a mission. Don't trigger one."
-- [ ] **B10 Abort:** A hosts, then runs `/mission abort`. Everyone
+- [ ] **B8 Denied path (v2 enforcement — watch closely):** while A
+      is in a mission, B deliberately walks into a *different*
+      mission trigger. B should get "Only the session host (A) can
+      start a mission" — and B's local mission entities should
+      vanish instead of syncing (A sees no duplicate mission peds
+      or vehicles from B). Note what B's game actually did: B's
+      local mission will likely fail once its entities are deleted
+      — that is the enforcement working, not a bug. **Edge case:**
+      if B is sitting in a mission vehicle when the lock starts,
+      note whether B is ejected cleanly or stranded/killed.
+- [ ] **B9 Host disconnect:** while A hosts a mission, A Alt-F4s.
+      B becomes host ("You are now the session host", `/host` → B)
+      and the mission transfers to B. If nobody is left, everyone
+      sees "Mission ended (host-left)" and the lock clears.
+- [ ] **B10 Late join:** C joins mid-mission. C immediately sees
+      "[A] is already in a mission. Don't trigger one." and `/host`
+      shows the right host.
+- [ ] **B11 Abort:** A hosts, then runs `/mission abort`. Everyone
       sees "Mission ended (aborted)". B runs `/mission abort` while
       A hosts → "only the mission host can abort".
-- [ ] **B11 Reconnect:** a player disconnects and reconnects
-      mid-session. No invisible-player or duplicate-ID issues from
-      StorySync (that fix lives in the Draythianna base).
+- [ ] **B12 Reconnect:** a player disconnects and reconnects
+      mid-session. They get a new (higher) parking slot — the old
+      slot is not reused. No invisible-player or duplicate-ID issues
+      from StorySync (that fix lives in the Draythianna base).
 
-## 5. Test C — CutsceneWatcher solo run (v2 groundwork, NOT wired in yet)
+## 5. Test C — host cutscene broadcast (v2, two-player)
 
-`Client/CutsceneWatcher.cs` is a prototype: it is **not** in the
-client `.csproj`, so the release zip does not include it. Don't try
-this until the watcher is wired into the build (open v2 choice).
+A is host, B is a player, both on the same builds. The watcher is
+now wired into the client build — no separate setup.
 
-When it is wired in, the run is: solo, Franklin intro mission.
-The watcher log (`Scripts\RageCoop\StorySync-Cutscene.log`) should
-record the intro cutscene, expected name `armenian_1_mcs_1`, plus
-position and duration. That fills in the origin/duration blanks in
-the mission→cutscene map (`StorySync/Shared/CutsceneMap.json`).
+- [ ] **C1 Host cutscene plays for everyone:** A triggers a mission
+      with a cutscene (Franklin intro). B's screen plays the same
+      cutscene at the same time, starting in sync (within ~2 s of
+      A's). Check the watcher log
+      (`Scripts\RageCoop\StorySync-Cutscene.log`) on A's machine —
+      it records the cutscene name (expected `armenian_1_mcs_1`
+      for the intro, if the memory pattern resolved it), position,
+      and duration. **Record the name + position + duration**: that
+      fills in the origin/duration blanks in the mission→cutscene
+      map (`StorySync/Shared/CutsceneMap.json`).
+- [ ] **C2 Protagonist switch:** B switches to Michael (or Trevor)
+      before A triggers a Franklin cutscene. B auto-switches to
+      Franklin for the cutscene, then is restored to Michael after
+      it ends (same position, health, model). No switch happens
+      when B already matches.
+- [ ] **C3 Shared skip:** during a broadcast cutscene, A skips.
+      It skips for B too. Then repeat with B skipping: only B's
+      playback ends (B desyncs, rejoins freeroam); A's keeps playing.
+- [ ] **C4 Non-host cutscene stays local:** B triggers a cutscene
+      outside a mission (or while A is not in a mission). A sees
+      nothing — no broadcast, no playback on A's screen.
+- [ ] **C5 Name unknown (native-only mode):** if the watcher log
+      shows the cutscene name as unknown (no verified memory
+      pattern yet), B should still get the "Host is in a cutscene
+      (name unknown)" notification and no broken playback. The map
+      fallback only fires when it finds exactly one candidate —
+      note whether it resolved or not.
 
 ## 6. If the game crashes loading into story mode
 
@@ -161,21 +211,19 @@ it. Isolate in order (re-add after each step):
    loading) and retry. If vanilla also crashes, verify the game
    files in Steam — that's a game-install problem, not a mod one.
 
-Known Nov 22 (test system): blackscreen then straight to desktop,
+Known Nov 22–28 (test system): blackscreen then straight to desktop,
 no Event Viewer entry, story mode worked before RAGECOOP and with
 the OG mod — and steps 1–2 did NOT fix it, so the crash is not in
 the RAGECOOP scripts or the trainer. Deleting
 `ScriptHookVDotNet-Loader.asi` DID fix it: game boots fully with SHV
-only. So the crash is SHVDN-side. Next: delete the rest of SHVDN
-(`ScriptHookVDotNet3.dll`, `ScriptHookVDotNet2.dll`,
-`ScriptHookVDotNet.ini`), re-run the installer to re-download the
-.206 nightly fresh, and reboot if .NET Framework 4.8 was just
-installed. Fallback if it still crashes: nightly .188 (the version
-the client was built against) —
-`github.com/scripthookvdotnet/scripthookvdotnet-nightly/releases/download/v3.7.0-nightly.188/ScriptHookVDotNet-v3.7.0-nightly.188.zip` —
-copy its `ScriptHookVDotNet3.dll` + loader `.asi` into the game
-folder (delete the old `ScriptHookVDotNet.asi` if both loaders end
-up present).
+only. So the crash is SHVDN-side. The empty-Scripts test still
+crashed (Nov 28) and the SHV log ends at launching `main()` for the
+Loader — the crash is inside the **.206 loader itself at startup**.
+.188 boots clean. **So: if the game crashes on load, check the SHVDN
+version first — .206 is the prime suspect, use .188** (manual swap
+per §1, including deleting a leftover .206 `ScriptHookVDotNet.dll`).
+Do NOT re-download .206 fresh expecting a fix — that was the Nov 22
+advice and it is wrong now.
 
 Note (Nov 22): a `Could not load file or assembly 'Lidgren.Network'`
 line while SHVDN scans `RageCoop.Core.dll` is most likely a benign
@@ -188,5 +236,7 @@ scripts actually fail to start.
 For every failure, keep: game build, SHV / SHVDN / LemonUI versions,
 the exact log lines (`ScriptHookVDotNet.log`,
 `Scripts\RageCoop\Data\RageCoop.Client.log`,
+`Scripts\RageCoop\StorySync-Cutscene.log`,
 `RageCoop.Server.log`), and what each player saw — especially the
-denied-path result in B7.
+denied-path result in B8, the parking positions in B2, and the
+cutscene name + origin + duration from C1 (those fill the map).
