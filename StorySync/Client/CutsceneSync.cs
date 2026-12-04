@@ -12,6 +12,10 @@
 //      class tries the static map (Shared/CutsceneMap.cs) and sends
 //      CutsceneDetected itself, with name="" when the map is
 //      ambiguous — see ResolveFromMap.
+//      v4.1: intro cutscenes are reported too — they start before the
+//      mission flag goes true, and the old mission-active gate meant
+//      they never broadcast. The server still only honors the session
+//      host's reports.
 //   2. The server broadcasts CutsceneBroadcast to the non-hosts.
 //      This class REQUEST_CUTSCENE(name, 8) and polls
 //      HAS_CUTSCENE_LOADED in Tick (never blocking), then replies
@@ -268,6 +272,44 @@ namespace StorySync.Client
             try
             {
                 _watcher.Tick();
+
+                // v4.1: reset a tentative intro session. OnWatcher-
+                // CutsceneStarted treats a cutscene that starts while
+                // the mission flag is false as the first cutscene of a
+                // possible mission — but if no mission follows (ambient
+                // cutscene), the counter must not poison the next real
+                // mission's order. Reset once no cutscene is active and
+                // no mission is active (during a real mission the flag
+                // is true, and during its intro cutscene the cutscene is
+                // active, so neither resets mid-mission).
+                if (_wasMissionActive && _missionCutsceneIndex > 0)
+                {
+                    bool missionActiveNow = false;
+                    bool cutsceneActiveNow = false;
+                    try
+                    {
+                        missionActiveNow = Game.IsMissionActive;
+                    }
+                    catch (Exception)
+                    {
+                        // Best effort; a failed read skips the reset.
+                        missionActiveNow = true;
+                    }
+                    try
+                    {
+                        cutsceneActiveNow = Game.IsCutsceneActive;
+                    }
+                    catch (Exception)
+                    {
+                        // Best effort; a failed read skips the reset.
+                        cutsceneActiveNow = true;
+                    }
+                    if (!missionActiveNow && !cutsceneActiveNow)
+                    {
+                        _wasMissionActive = false;
+                        _missionCutsceneIndex = 0;
+                    }
+                }
 
                 // A pending protagonist restore runs first and is
                 // independent of the playback state machine.
@@ -1173,12 +1215,21 @@ namespace StorySync.Client
                 }
                 if (!missionActive)
                 {
-                    // Not in a mission: reset the session counter. A
-                    // cutscene outside a mission is not part of the
-                    // mission's cutscene order.
-                    _wasMissionActive = false;
-                    _missionCutsceneIndex = 0;
-                    return;
+                    // v4.1: an intro cutscene starts BEFORE the mission
+                    // flag goes true — the old code returned here, so
+                    // intro cutscenes never reported and never broadcast
+                    // (Dec 3 playtest: the tonya1 intro started at
+                    // 19:28:03, the flag flipped ~41 s later). Report it
+                    // anyway: the server only broadcasts the session
+                    // host's reports, so a non-host's report is ignored
+                    // there. Treat it as the first cutscene of a possible
+                    // mission session (index 1 below); Tick resets the
+                    // tentative session if no mission follows. The name
+                    // stays unknown unless the map resolves it uniquely
+                    // (it almost never does — see ResolveFromMap); an
+                    // unknown name is sent as "" (notify-only).
+                    _wasMissionActive = true;
+                    _missionCutsceneIndex = 0; // incremented below to 1
                 }
                 if (!_wasMissionActive)
                 {

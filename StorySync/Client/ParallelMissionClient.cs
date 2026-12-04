@@ -131,7 +131,18 @@ namespace StorySync.Client
         // ------------------------------------------------------------------
 
         // How long to keep retrying the join teleport (Game.GameTime ms).
-        private const int TeleportRetryTimeoutMs = 10000;
+        // v4.1: 120 s — the tonya1 intro cutscene takes ~76 s wall
+        // (Dec 3 playtest), so a 10 s wait gave up while the cutscene
+        // was still legitimately playing, abandoned the teleport, and
+        // (before the v4.1 fade fix) left the screen black.
+        private const int TeleportRetryTimeoutMs = 120000;
+
+        // How long after leaving parallel mode the non-host local-start
+        // guard stays off (Game.GameTime ms). The just-terminated local
+        // instance needs a tick to die; without the cooldown the guard
+        // would see its dying thread, "terminate" it again, and wrongly
+        // notify the player. Same length as GuardTimeoutMs below.
+        private const int RogueGuardCooldownMs = 5000;
 
         // How long to wait for a requested script to load (HAS_SCRIPT_LOADED).
         private const int ScriptLoadTimeoutMs = 10000;
@@ -271,6 +282,18 @@ namespace StorySync.Client
         private string _hostName = "";
         private int _hostId;
 
+        // v4.1 — session-host knowledge (pushed by MissionSyncClient
+        // every tick) + the non-host local-start guard + the
+        // connect-time save backup. The guard and the backup both need
+        // to know whether this client is the session host, and both run
+        // from Tick while NOT parallel-joined — before any mission can
+        // start.
+        private int _sessionHostId; // 0 = not known yet (HostAssigned not arrived)
+        private bool _amSessionHost;
+        private bool _backupAttempted; // connect-time SaveGuard attempt, once per session
+        private string _rogueScript = ""; // profile script a rogue local start is running
+        private int _rogueGuardCooldownSetGameTime; // 0 = no cooldown; set on leaving parallel mode
+
         // Offset enforcement (non-host only).
         private readonly HashSet<int> _offsetModelHashes = new HashSet<int>();
         private readonly List<Vector3> _offsetAnchors = new List<Vector3>();
@@ -373,6 +396,253 @@ namespace StorySync.Client
             }
         }
 
+        // ------------------------------------------------------------------
+        // v4.1 — session-host knowledge, connect-time save backup, and
+        // the non-host local-start guard. All driven from Tick while
+        // NOT parallel-joined (MissionSyncClient pushes the host state
+        // every tick; the guard + backup read it here).
+        // ------------------------------------------------------------------
+
+        /// <summary>
+        /// Session-host state for this server connection, pushed by
+        /// MissionSyncClient every tick (HostAssigned arrives on connect
+        /// and on ready). The guard and the backup both need it: the
+        /// guard only fires for a non-host, the backup only runs for a
+        /// non-host. Becoming the session host clears any pending rogue
+        /// (a local mission I started is now the host mission — it must
+        /// NOT be terminated). Never throws.
+        /// </summary>
+        public void NoteSessionHost(int sessionHostId, bool amSessionHost)
+        {
+            try
+            {
+                bool wasHost = _amSessionHost;
+                _sessionHostId = sessionHostId;
+                _amSessionHost = amSessionHost;
+                if (amSessionHost && !wasHost && !string.IsNullOrEmpty(_rogueScript))
+                {
+                    _rogueScript = "";
+                    Log("ParallelMission: became session host — rogue local-start guard cleared.");
+                }
+            }
+            catch (Exception ex)
+            {
+                LogOnce("notehost", "ParallelMission: NoteSessionHost failed: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// Per-session state reset, called by MissionSyncClient when the
+        /// client is no longer on a server. The next connect re-attempts
+        /// the save backup and re-learns the session host. Never throws.
+        /// </summary>
+        public void OnDisconnected()
+        {
+            try
+            {
+                _sessionHostId = 0;
+                _amSessionHost = false;
+                _backupAttempted = false;
+                _rogueScript = "";
+                _rogueGuardCooldownSetGameTime = 0;
+            }
+            catch (Exception ex)
+            {
+                LogOnce("ondisc", "ParallelMission: OnDisconnected failed: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// Connect-time SaveGuard backup (v4.1 — moved off the join).
+        /// Runs once per server session, on a non-host, as soon as the
+        /// session host is known and no mission is active — before the
+        /// player can reach any mission trigger. BackupOnJoin itself
+        /// still refuses mid-mission (that refusal is the safety rule);
+        /// when it refuses here the attempt is NOT consumed, so it
+        /// retries after the mission ends and protects the NEXT
+        /// mission. The host never backs up (their save is canonical).
+        /// Never throws.
+        /// </summary>
+        public void TryBackupSaveOnConnect()
+        {
+            try
+            {
+                if (_backupAttempted)
+                {
+                    return;
+                }
+                if (_sessionHostId == 0)
+                {
+                    return; // host not known yet — retry next tick
+                }
+                if (_amSessionHost)
+                {
+                    _backupAttempted = true;
+                    return;
+                }
+                bool missionActive = false;
+                try
+                {
+                    missionActive = Game.IsMissionActive;
+                }
+                catch (Exception ex)
+                {
+                    LogOnce("backup-flag", "ParallelMission: connect-time backup flag read failed: " + ex.Message);
+                    return; // unknown — retry next tick
+                }
+                if (missionActive)
+                {
+                    return; // retry after the mission ends
+                }
+                _backupAttempted = true;
+                try
+                {
+                    if (_saveGuard != null)
+                    {
+                        _saveGuard.BackupOnJoin();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    LogOnce("saveguard", "ParallelMission: connect-time SaveGuard.BackupOnJoin failed: " + ex.Message);
+                }
+            }
+            catch (Exception ex)
+            {
+                LogOnce("backup", "ParallelMission: TryBackupSaveOnConnect failed: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// v4.1 — non-host local-start guard (Cole's Dec 3 request).
+        /// A mission must ONLY start via the host's relay (parallel join
+        /// -&gt; START_NEW_SCRIPT), never via the local walk-up trigger:
+        /// on a non-host client, poll every tick for a profiled mission
+        /// script running locally (the 6 profiles). A running script
+        /// with no parallel session and no local instance under our
+        /// control is a ROGUE start — terminate it. If a cutscene is
+        /// active when detected, DEFER the terminate until the cutscene
+        /// ends, then terminate before gameplay. Never fires when: not
+        /// on a server (solo play is untouched — Tick is only called
+        /// while on a server, and the session host must be known),
+        /// this client IS the session host, a parallel session is
+        /// active, or our own local instance is starting/running
+        /// (_localState != Idle). The double-start guard in
+        /// DriveLocalInstance ("already running locally — joining that
+        /// instance") is untouched and still covers the relay case.
+        /// Never throws.
+        /// </summary>
+        private void PollRogueLocalStart()
+        {
+            try
+            {
+                // Guard conditions (all must hold).
+                if (_sessionHostId == 0 || _amSessionHost)
+                {
+                    return; // host unknown yet, or I am the host
+                }
+                if (_parallelJoined)
+                {
+                    return; // a parallel session owns the mission
+                }
+                if (_localState != LocalInstanceState.Idle)
+                {
+                    return; // our own local instance starting/running
+                }
+                if (_rogueGuardCooldownSetGameTime != 0
+                    && ElapsedMs(Game.GameTime, _rogueGuardCooldownSetGameTime) < RogueGuardCooldownMs)
+                {
+                    return; // just left a mission; let the old thread die
+                }
+
+                MissionProfile running = IdentifyRunningParallelMission();
+                if (running == null)
+                {
+                    // Nothing rogue running — clear any pending defer
+                    // (the script ended on its own).
+                    _rogueScript = "";
+                    return;
+                }
+
+                string script = running.ScriptName;
+                if (!string.Equals(_rogueScript, script, StringComparison.Ordinal))
+                {
+                    // Fresh detection: remember it and tell the player
+                    // why nothing is happening (once per script).
+                    _rogueScript = script;
+                    Log("ParallelMission: rogue local start detected — '" + script
+                        + "' (" + running.DisplayName + ") running without a parallel session.");
+                    Notify("~y~StorySync:~s~ Mission starts with the host — hold on.");
+                }
+
+                bool cutsceneActive = false;
+                try
+                {
+                    cutsceneActive = Game.IsCutsceneActive;
+                }
+                catch (Exception)
+                {
+                    // Best effort; a failed read terminates now.
+                }
+                if (cutsceneActive)
+                {
+                    // DEFER: terminating mid-cutscene would wedge the
+                    // cutscene. Wait for it to end, then terminate
+                    // before gameplay (next tick re-checks).
+                    LogOnce("rogue-defer", "ParallelMission: rogue '" + script
+                        + "' detected during a cutscene — terminate deferred until the cutscene ends.");
+                    return;
+                }
+
+                if (TerminateScript(script))
+                {
+                    Log("ParallelMission: terminated rogue local start of '" + script
+                        + "' (" + running.DisplayName + ").");
+                    // The thread needs a tick to die — keep the guard
+                    // off briefly so it does not see the dying thread,
+                    // "terminate" it again, and notify a second time.
+                    try
+                    {
+                        _rogueGuardCooldownSetGameTime = Game.GameTime;
+                    }
+                    catch (Exception)
+                    {
+                        // Best effort; a failed read just skips the
+                        // cooldown (a duplicate notify is harmless).
+                    }
+                }
+                _rogueScript = "";
+            }
+            catch (Exception ex)
+            {
+                LogOnce("rogue", "ParallelMission: PollRogueLocalStart failed: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// TERMINATE_ALL_SCRIPTS_WITH_THIS_NAME for one script name.
+        /// Returns false when the native throws (the caller logs).
+        /// Shared by AbortLocalInstance and the rogue guard. Never throws.
+        /// </summary>
+        private bool TerminateScript(string scriptName)
+        {
+            if (string.IsNullOrEmpty(scriptName))
+            {
+                return false;
+            }
+            try
+            {
+                Function.Call(Hash.TERMINATE_ALL_SCRIPTS_WITH_THIS_NAME, scriptName);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                LogOnce("terminate", "ParallelMission: TERMINATE_ALL_SCRIPTS_WITH_THIS_NAME failed for "
+                    + scriptName + ": " + ex.Message);
+                return false;
+            }
+        }
+
         public ParallelMissionClient(Action<string> log, Func<string> usernameProvider,
             CutsceneSync cutsceneSync)
         {
@@ -436,6 +706,14 @@ namespace StorySync.Client
             }
             try
             {
+                // v4.1 — runs BEFORE the parallel-joined early return
+                // below: both only make sense while NOT joined. The
+                // non-host local-start guard kills a mission the player
+                // triggered themselves (the host's relay is the only
+                // legitimate start), and the connect-time save backup
+                // must land before any mission trigger can fire.
+                PollRogueLocalStart();
+                TryBackupSaveOnConnect();
                 if (_restorePending)
                 {
                     DriveRestore();
@@ -477,19 +755,37 @@ namespace StorySync.Client
                     // skipped (e.g. player in a vehicle) — fading in
                     // there is still correct; the black screen must
                     // never linger.
+                    // v4.1: a fade-in issued while a cutscene is active
+                    // may be swallowed by the cutscene — do NOT count
+                    // it done until no cutscene is active, so the next
+                    // tick after the cutscene ends retries it. The
+                    // abandon path already issued one FadeIn at once;
+                    // this block is the second chance.
                     if (_teleportDone && !_fadeInDone)
                     {
-                        _fadeInDone = true;
+                        bool cutsceneActive = false;
                         try
                         {
-                            if (_party != null)
-                            {
-                                _party.FadeIn();
-                            }
+                            cutsceneActive = Game.IsCutsceneActive;
                         }
-                        catch (Exception ex)
+                        catch (Exception)
                         {
-                            LogOnce("party-fadein", "ParallelMission: party FadeIn failed: " + ex.Message);
+                            // Best effort; a failed read counts as done.
+                        }
+                        if (!cutsceneActive)
+                        {
+                            _fadeInDone = true;
+                            try
+                            {
+                                if (_party != null)
+                                {
+                                    _party.FadeIn();
+                                }
+                            }
+                            catch (Exception ex)
+                            {
+                                LogOnce("party-fadein", "ParallelMission: party FadeIn failed: " + ex.Message);
+                            }
                         }
                     }
                     try
@@ -827,6 +1123,19 @@ namespace StorySync.Client
             _startPending = false;
             _switchPending = false;
             _fadeInDone = false;
+            // v4.1: the just-terminated local instance needs a tick to
+            // die — keep the rogue guard off briefly so it does not see
+            // the dying thread, "terminate" it again, and wrongly tell
+            // the player the mission starts with the host.
+            try
+            {
+                _rogueGuardCooldownSetGameTime = Game.GameTime;
+            }
+            catch (Exception)
+            {
+                _rogueGuardCooldownSetGameTime = 0;
+            }
+            _rogueScript = "";
             _allyModelHashes.Clear();
             _enemyModelHashes.Clear();
             try
@@ -1100,25 +1409,17 @@ namespace StorySync.Client
                 return; // host plays normally; observation starts in Tick
             }
 
-            // SaveGuard (non-host only — the host's save is canonical):
-            // back up the guest save BEFORE the local instance starts.
-            // BackupOnJoin refuses while a mission is already active,
-            // so a rogue local mission is never backed up mid-mission.
+            // SaveGuard backup moved to connect time (v4.1,
+            // TryBackupSaveOnConnect — called from Tick while on a
+            // server): by join time the local mission may already be
+            // active (the walk-up trigger fires before the host's relay
+            // arrives) and BackupOnJoin refuses mid-mission, so the
+            // join-time call protected nothing. The host's save is
+            // canonical and never backed up.
             // Mission party: banner + fade out; FadeIn lands with the
-            // teleport (Tick).
+            // teleport (Tick) — or at once if the teleport is abandoned.
             _fadeInDone = false;
             _lastRelationshipFixGameTime = 0;
-            try
-            {
-                if (_saveGuard != null)
-                {
-                    _saveGuard.BackupOnJoin();
-                }
-            }
-            catch (Exception ex)
-            {
-                LogOnce("saveguard", "ParallelMission: SaveGuard.BackupOnJoin failed: " + ex.Message);
-            }
             try
             {
                 if (_party != null)
@@ -1831,6 +2132,22 @@ namespace StorySync.Client
                     _teleportPending = false;
                     _teleportDone = true;
                     Log("ParallelMission: cutscene never ended — join teleport abandoned (the mission script places the player).");
+                    // v4.1: the join faded the screen out — fade back in
+                    // NOW, in this same tick, instead of relying on
+                    // Tick's fade-in block (the Dec 3 playtest left the
+                    // screen black here). Tick still retries after the
+                    // cutscene ends if this fade is swallowed by it.
+                    try
+                    {
+                        if (_party != null)
+                        {
+                            _party.FadeIn();
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        LogOnce("party-fadein-abandon", "ParallelMission: party FadeIn on teleport abandon failed: " + ex.Message);
+                    }
                 }
                 return;
             }
@@ -2021,14 +2338,9 @@ namespace StorySync.Client
             {
                 return;
             }
-            try
+            if (TerminateScript(script))
             {
-                Function.Call(Hash.TERMINATE_ALL_SCRIPTS_WITH_THIS_NAME, script);
                 Log("ParallelMission: terminated local instance of '" + script + "'.");
-            }
-            catch (Exception ex)
-            {
-                LogOnce("abort", "ParallelMission: TERMINATE_ALL_SCRIPTS_WITH_THIS_NAME failed for " + script + ": " + ex.Message);
             }
         }
 

@@ -12,13 +12,27 @@ Your local clone is behind `main`. Before building anything locally:
 git pull
 ```
 
-Fork head is past `2915100` (Nov 30, 2026) — StorySync v2 + shared-mission
-v3, plus **StorySync v4 (parallel instances)**: director + spawn
-offsetting/shadowing for armenian1 and the five towing missions
-(tonya1–5), ghost mode as fallback. See `StorySync/PARALLEL-MODE.md`
-for the wire, the profiles, and the D-1–D-10 Windows test list.
-The one-click installer in this push installs SHVDN .188 (pinned —
-the .206 loader crashes on the test rig) and copies the core DLL.
+Fork head is `680c7e7` (Dec 3, 2026) — StorySync v4 (parallel
+instances) + the one-click installer pinned to SHVDN .188 (the .206
+loader crashes on the test rig) + the core-DLL copy fix. See
+`StorySync/PARALLEL-MODE.md` for the wire, the profiles, and the
+D-1–D-15 Windows test list.
+
+**StorySync v4.1 (staged as fork-push19, not yet pushed):** five fixes
+from the Dec 3 tonya1 playtest — (1) a non-host local-start guard so
+a mission can only start via the host's relay, never by walking up
+to a trigger alone; (2) the server now writes `RageCoop.Server.log`
+(console AND file); (3) the join teleport waits up to 120 s for the
+intro cutscene (~76 s wall) and fades the screen back in at once if
+abandoned — no more black screen; (4) the SaveGuard backup runs on
+connect, before any mission trigger can fire; (5) intro cutscenes
+now report and broadcast even though they start before the mission
+flag goes true. Windows gate for this batch: D-11–D-15 in
+`StorySync/PARALLEL-MODE.md` §5 — run D-11 (walk up to Tonya alone
+as non-host: mission must NOT start locally, host relay starts it
+cleanly), D-12 (backup folder appears on connect), D-13 (no black
+screen on join during the intro cutscene), D-14 (intro broadcast),
+D-15 (server log file exists) before D-9.
 
 ## 1. Prerequisites (verified)
 
@@ -39,13 +53,11 @@ RAGECOOP script fails with `NullReferenceException` at
 `GTA.Script..ctor()` line 41, plus garbled console text. Which one to
 keep depends on the version: **.188 keeps `ScriptHookVDotNet.asi`
 (delete any `ScriptHookVDotNet-Loader.asi`)**; .206 keeps the Loader
-one (delete the old `.asi`). The installer still downloads the
-latest nightly (.206) — until the pin to .188 is pushed, do the
-.188 swap by hand: delete ALL SHVDN files (including a leftover
-.206 `ScriptHookVDotNet.dll` — mixing .206 core with .188 is
-forbidden by SHVDN's FAQ), then copy the .188 zip's
-`ScriptHookVDotNet3.dll` + `ScriptHookVDotNet.asi` into the game
-folder.
+one (delete the old `.asi`). The installer pins SHVDN to the .188
+nightly (the .206 loader crashes on the test rig) and deletes any
+leftover .206 `ScriptHookVDotNet-Loader.asi` and
+`ScriptHookVDotNet.dll` — mixing .206 core with .188 is forbidden
+by SHVDN's FAQ.
 
 ## 2. Build to test — use the release zip, don't build locally
 

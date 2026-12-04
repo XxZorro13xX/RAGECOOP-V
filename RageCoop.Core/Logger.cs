@@ -44,14 +44,16 @@ namespace RageCoop.Core
             {
                 LoggerThread = new Thread(() =>
                   {
-                      if (!UseConsole)
+                      // v4.1: always wait for the log path and drop the old
+                      // file once. The old if (!UseConsole) gate skipped
+                      // this for the server (UseConsole=true), so its old
+                      // log was never cleared — and, with the old Flush,
+                      // never written at all.
+                      while (LogPath == default)
                       {
-                          while (LogPath == default)
-                          {
-                              Thread.Sleep(100);
-                          }
-                          if (File.Exists(LogPath) && overwrite) { File.Delete(LogPath); }
+                          Thread.Sleep(100);
                       }
+                      if (File.Exists(LogPath) && overwrite) { File.Delete(LogPath); }
                       while (!Stopping)
                       {
                           Flush();
@@ -206,21 +208,37 @@ namespace RageCoop.Core
             {
                 if (Buffer != "")
                 {
+                    // v4.1: console AND file are independent, not either/or.
+                    // The server logs to both (UseConsole=true + LogPath
+                    // set); the client logs to the file only
+                    // (UseConsole=false). The old either/or meant the
+                    // server never wrote its log file.
+                    string pending = Buffer;
+                    Buffer = "";
                     if (UseConsole)
                     {
-                        Console.Write(Buffer);
-                        Buffer = "";
+                        Console.Write(pending);
                     }
-                    else
+                    if (LogPath != default)
                     {
                         try
                         {
                             logWriter = new StreamWriter(LogPath, true, Encoding.UTF8);
-                            logWriter.Write(Buffer);
+                            logWriter.Write(pending);
                             logWriter.Close();
-                            Buffer = "";
                         }
-                        catch { }
+                        catch
+                        {
+                            // File write failed: re-queue for the next
+                            // flush, unless the console already showed
+                            // these lines (then they are not lost, just
+                            // not in the file — and re-queueing would
+                            // print them to the console twice).
+                            if (!UseConsole)
+                            {
+                                Buffer = pending + Buffer;
+                            }
+                        }
                     }
                 }
 

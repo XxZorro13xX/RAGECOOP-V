@@ -288,11 +288,41 @@ namespace StorySync.Client
                     _sessionHostName = "";
                     _sessionHostId = 0;
                     _amSessionHost = false;
+                    // v4.1: reset the parallel client's per-session
+                    // state too (save-backup attempt, rogue guard).
+                    try
+                    {
+                        if (_parallel != null)
+                        {
+                            _parallel.OnDisconnected();
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        LogOnce("parallel-disc", "StorySync: ParallelMissionClient.OnDisconnected failed: " + ex);
+                    }
                     UpdateMissionGate();
                     return;
                 }
 
                 PollMissionFlag();
+
+                // v4.1: keep the parallel client current on session-host
+                // state (its non-host local-start guard and its
+                // connect-time save backup both need it) and attempt the
+                // connect-time backup.
+                try
+                {
+                    if (_parallel != null)
+                    {
+                        _parallel.NoteSessionHost(_sessionHostId, _amSessionHost);
+                        _parallel.TryBackupSaveOnConnect();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    LogOnce("parallel-host", "StorySync: parallel session-host/backup update failed: " + ex);
+                }
 
                 // Teammate ticks — only while on a server, after the
                 // mission-flag polling above. They run on EVERY tick,

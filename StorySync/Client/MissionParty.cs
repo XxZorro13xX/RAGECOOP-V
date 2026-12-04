@@ -220,18 +220,20 @@ namespace StorySync.Client
         }
 
         /// <summary>
-        /// Fade the screen back in (DO_SCREEN_FADE_IN, 500 ms). No-op when
-        /// not faded out. Called by the parallel client after its teleport
-        /// has landed, and by EndCutsceneTransition. Never throws.
+        /// Fade the screen back in (DO_SCREEN_FADE_IN, 500 ms). Called by
+        /// the parallel client after its teleport has landed, when a
+        /// teleport is abandoned, and by EndCutsceneTransition.
+        /// v4.1: ALWAYS issues the native, even when this class thinks
+        /// the screen is already in — a fade-in issued while a cutscene
+        /// is active may be swallowed by the cutscene, and the parallel
+        /// client retries after the cutscene ends; an early return on
+        /// the local flag would make every retry a no-op. Fading in an
+        /// already-visible screen is harmless. Never throws.
         /// </summary>
         public void FadeIn()
         {
             try
             {
-                if (!_isFadedOut)
-                {
-                    return;
-                }
                 Function.Call(Hash.DO_SCREEN_FADE_IN, FadeDurationMs);
                 _isFadedOut = false;
             }

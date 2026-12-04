@@ -285,6 +285,21 @@ Ghost mode stays available as the fallback at every step.
 | D-9 | Towing series: tonya1 first, then tonya2–5 in order. Tow truck offsets; attached target car moves with the truck on both clients (Q-T3: does RAGECOOP sync the attached vehicle as part of the tow truck's state, or drop it?); tonya3/tonya4 start by phone with no cutscene and no Tonya ped; each pass writes its own packed-stat bool (1099–1103) and the next Tonya mission triggers | Tonya profiles + attach sync |
 | D-10 | Stale-client guard: a client that stops reporting stage (e.g. alt-tabs / crashes) receives NO resync after 60 s of silence | Resync freshness rule |
 
+### v4.1 checks (Dec 3 playtest fixes — run these before D-9)
+
+The Dec 3 tonya1 playtest showed the non-host's local tonya1
+auto-triggering on walk-up, a skipped save backup, a black screen
+after the join teleport gave up, and no intro-cutscene broadcast.
+The v4.1 batch fixes all four; verify each on Windows:
+
+| # | Test | Settles |
+|---|---|---|
+| D-11 | **Rogue-guard test (the priority):** non-host walks up to Tonya alone (host idle, no relay). The mission must NOT start locally — the client terminates the rogue `tonya1` thread and shows "Mission starts with the host — hold on." Then the host starts tonya1; the relay starts it cleanly on both machines (the double-start guard — "already running locally — joining that instance" — still applies to the relay case). Solo play (not on a server) and the host are unaffected. | Fix 1: non-host local-start guard |
+| D-12 | **Backup-on-connect:** non-host connects and spawns; a `StorySyncBackup\<timestamp>\` folder appears under the GTA V profile BEFORE either player reaches a mission trigger. Join a mission later — no second backup, no mid-mission backup. (The old join-time backup is gone: by join time the local mission was often already active and the backup refused.) | Fix 4: SaveGuard ordering |
+| D-13 | **Fade-in on abandon + 120 s cutscene wait:** non-host joins tonya1 while the ~76 s intro cutscene is playing. The join teleport waits for the cutscene (no ~10 s give-up). If the teleport is ever abandoned, the screen fades back in at once — it must never stay black. | Fix 3: black-screen fix |
+| D-14 | **Intro-cutscene broadcast:** host walks up to Tonya; the intro cutscene starts BEFORE the mission flag goes true. The non-host still receives the broadcast (name unknown → notify-only) and the host's screen is not double-played. | Fix 5: broadcast gate |
+| D-15 | **Server log file:** after a session, `RageCoop.Server.log` exists next to the server exe with the session's lines; the console still prints them too. The client log (`Scripts\RageCoop\Data\RageCoop.Client.log`) is unchanged (file only). | Fix 2: server log file |
+
 ## 6. Files
 
 - `Shared/StorySyncEvents.cs` — v4 section added; stale v3 NOTE
@@ -319,3 +334,67 @@ Ghost mode stays available as the fallback at every step.
   server DLL, and `MissionProfiles.cs` uses only C# ≤ 7.3 syntax.
 - Windows in-game verification: none yet — tests D-1–D-10 above are
   all still to run.
+
+## 8. v4.1 fix batch (Dec 3, 2026 — staged as fork-push19, NOT pushed)
+
+Five fixes from the Dec 3 tonya1 playtest diagnosis (see TESTING.md
+§0 and the D-11–D-15 checks above). No wire, profile, or mission-logic
+changes.
+
+1. **Non-host local-start guard** (`Client/ParallelMissionClient.cs`):
+   per-tick poll over the 6 profiles via the existing
+   `IdentifyRunningParallelMission()`; a profile script running with no
+   parallel session and no local instance starting/running is
+   terminated (`TERMINATE_ALL_SCRIPTS_WITH_THIS_NAME`, hash
+   `0x9DC711BC69C548DF` verified by reflection against SHVDN3.188) and
+   the player is notified once ("Mission starts with the host — hold
+   on."). Deferred while a cutscene is active, then terminated before
+   gameplay. Never fires solo, as host, while parallel-joined, or for
+   our own instance. 5 s cooldown after leaving a mission (and after a
+   guard terminate) so a dying thread is not re-terminated / re-notified.
+   `AbortLocalInstance()` now shares the `TerminateScript` helper.
+   Session-host state reaches the client via new `NoteSessionHost()` +
+   `OnDisconnected()`, driven from `MissionSyncClient.OnTick` /
+   `!IsOnServer`.
+2. **Server log file** (`RageCoop.Core/Logger.cs`): `Flush()` now writes
+   console AND file independently (was either/or — the server never
+   wrote its log). The logger thread always waits for `LogPath` and
+   deletes the old file once (removed the `if (!UseConsole)` gate,
+   file open guarded against null `LogPath`). Client logger unchanged
+   (file only). A failed file write re-queues only when `UseConsole`
+   is false, so console output is never duplicated.
+3. **Fade-in on teleport abandon** (`Client/ParallelMissionClient.cs`,
+   `Client/MissionParty.cs`): `TeleportRetryTimeoutMs` 10 s → 120 s
+   (the tonya1 intro takes ~76 s wall); the abandon path calls
+   `MissionParty.FadeIn()` at once; Tick's fade-in block does not mark
+   `_fadeInDone` while a cutscene is active (retries after it ends);
+   `FadeIn()` always issues `DO_SCREEN_FADE_IN` (dropped the
+   `_isFadedOut` early return, so retries actually re-issue).
+4. **SaveGuard backup ordering** (`Client/ParallelMissionClient.cs`,
+   `Client/MissionSyncClient.cs`, `Client/SaveGuard.cs` header): new
+   `TryBackupSaveOnConnect()` — once per session, non-host only, as
+   soon as the session host is known and no mission is active. The
+   join-time `BackupOnJoin` call in `EnterParallelMode` is removed
+   (by join time the local mission was often already active and the
+   backup refused). A refused attempt is NOT consumed — it retries
+   after the mission ends. Never backs up mid-mission.
+5. **Cutscene broadcast gate** (`Client/CutsceneSync.cs`):
+   `OnWatcherCutsceneStarted` no longer returns early when the mission
+   isn't active — intro cutscenes (which start before the flag goes
+   true) are now reported, with the name left "" when unknown
+   (notify-only); the server still only broadcasts the session host's
+   reports. `Tick()` resets a tentative intro session once neither a
+   mission nor a cutscene is active, so an ambient cutscene doesn't
+   poison the next mission's cutscene order. `CutsceneWatcher.cs:645`
+   needs no change (the watcher only sends when it knows the name;
+   the CutsceneSync fallback is the sender in native-only mode).
+
+Build status (this pass): server `~/.dotnet/dotnet build
+Server/StorySync.Server.csproj -c Release` → **0 errors, 2 warnings**
+(pre-existing MSB3277 SharpZipLib). Client compile-check (scratch
+net48 project, LangVersion 7.3, real SHVDN3.188 + real
+`RageCoop.Core.dll` built from source, stub `RageCoop.Client.dll`
+declaring only the used API surface) → **0 errors, 34 warnings**
+(33 pre-existing CS0618 obsolete-API calls + 1 stub-only CS0067;
+the v4.1 edits added no new warnings). No in-game behaviour verified
+— D-11–D-15 are the Windows gate for this batch.

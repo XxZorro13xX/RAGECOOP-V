@@ -18,13 +18,18 @@
 //
 // HOOK (one-directional coupling — SaveGuard knows nothing about parallel
 // internals; the parallel client drives it):
-//   ParallelMissionClient (or SharedMissionClient's parallel path), on the
-//   SCRIPT thread, when a parallel mission join begins:
-//       _saveGuard.BackupOnJoin();            // BEFORE starting the local instance
-//   BackupOnJoin() REFUSES when Game.IsMissionActive is already true, so the
-//   call MUST happen before START_NEW_SCRIPT / before the local mission flag
-//   goes true. On MissionStarted receipt the local flag is still false —
-//   that is the right moment. If the flag is already true the backup is
+//   ParallelMissionClient.TryBackupSaveOnConnect(), on the SCRIPT thread,
+//   on every tick while on a server (MissionSyncClient drives it): the
+//   backup runs once per session, on a non-host, as soon as the session
+//   host is known and no mission is active — BEFORE the local instance
+//   starts, and before the player can reach any mission trigger.
+//   v4.1: the backup used to run on the parallel join (BackupOnJoin in
+//   EnterParallelMode) — by then the local mission was often already
+//   active (the walk-up trigger fires before the host's relay arrives)
+//   and BackupOnJoin refuses mid-mission, so the join-time call
+//   protected nothing. The refusal itself is unchanged: a backup is
+//   never taken mid-mission, and a refused connect-time attempt retries
+//   after the mission ends. If the flag is already true the backup is
 //   skipped with a log line (a late backup would copy a mid-mission save,
 //   which is exactly what we are protecting against).
 //
