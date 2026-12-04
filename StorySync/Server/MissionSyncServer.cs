@@ -104,6 +104,12 @@ namespace StorySync.Server
         private string _missionDisplayName = "";
         private string _missionProtagonist = "";
 
+        // ---- v4: parallel mode. Whether the host client has a
+        // parallel profile for the active mission (MissionStartRequest
+        // arg 6). Stored with the mission state and relayed in
+        // MissionStarted arg 6. ----
+        private bool _parallelCapable;
+
         // Last mission, kept for "/mission status" after the lock clears.
         private string _lastHostName = "";
         private string _lastDisplayName = "";
@@ -116,6 +122,12 @@ namespace StorySync.Server
             {
                 API.RegisterCustomEventHandler(StorySyncEvents.MissionStartRequest, OnMissionStartRequest);
                 API.RegisterCustomEventHandler(StorySyncEvents.MissionEnded, OnMissionEnded);
+
+                // v4: parallel-instances director handlers live in
+                // Server/MissionDirector.cs (same partial class).
+                API.RegisterCustomEventHandler(StorySyncEvents.StageUpdate, OnStageUpdate);
+                API.RegisterCustomEventHandler(StorySyncEvents.MissionFailed, OnMissionFailed);
+                API.RegisterCustomEventHandler(StorySyncEvents.CarChoice, OnCarChoice);
 
                 API.Events.OnPlayerConnected += OnPlayerConnected;
                 API.Events.OnPlayerReady += OnPlayerReady;
@@ -154,6 +166,8 @@ namespace StorySync.Server
                     _missionScript = "";
                     _missionDisplayName = "";
                     _missionProtagonist = "";
+                    _parallelCapable = false;
+                    ClearDirectorStateLocked();
                     _sessionHost = null;
                     _sessionHostName = "";
                     _sessionHostId = 0;
@@ -193,12 +207,19 @@ namespace StorySync.Server
                 string missionScript = "";
                 string displayName = "";
                 string protagonist = "";
+                // v4: parallel capability (arg 6), read defensively. A
+                // 6-arg (v3) request means "not parallel-capable".
+                int parallelCapable = StorySyncEvents.ParallelCapableNo;
                 if (e.Args != null && e.Args.Length >= 6)
                 {
                     StorySyncEvents.TryGetInt(e.Args, 2, out missionId);
                     StorySyncEvents.TryGetString(e.Args, 3, out missionScript);
                     StorySyncEvents.TryGetString(e.Args, 4, out displayName);
                     StorySyncEvents.TryGetString(e.Args, 5, out protagonist);
+                }
+                if (e.Args != null && e.Args.Length >= 7)
+                {
+                    StorySyncEvents.TryGetInt(e.Args, 6, out parallelCapable);
                 }
 
                 lock (_lock)
@@ -251,13 +272,28 @@ namespace StorySync.Server
                     _missionScript = missionScript;
                     _missionDisplayName = displayName;
                     _missionProtagonist = protagonist;
+                    // v4: store the reported parallel capability.
+                    _parallelCapable = parallelCapable == StorySyncEvents.ParallelCapableYes;
 
                     SendTo(e.Client, StorySyncEvents.MissionGranted, _hostName, _hostId);
                     BroadcastExcept(_host, StorySyncEvents.MissionStarted, _hostName, _hostId,
-                        _missionId, _missionScript, _missionDisplayName, _missionProtagonist);
-                    API.SendChatMessage("Mission started — host is " + _hostName
-                        + ". Don't trigger a mission or entities will duplicate.",
-                        null, "StorySync");
+                        _missionId, _missionScript, _missionDisplayName, _missionProtagonist,
+                        _parallelCapable ? StorySyncEvents.ParallelCapableYes : StorySyncEvents.ParallelCapableNo);
+                    // v4: when the mission is parallel-capable, non-hosts
+                    // join in parallel (same mission, their own instance)
+                    // instead of being told not to trigger a mission.
+                    if (_parallelCapable)
+                    {
+                        API.SendChatMessage("Mission started — host is " + _hostName
+                            + ". Parallel mode: join the same mission yourself (your own instance), don't start a different one.",
+                            null, "StorySync");
+                    }
+                    else
+                    {
+                        API.SendChatMessage("Mission started — host is " + _hostName
+                            + ". Don't trigger a mission or entities will duplicate.",
+                            null, "StorySync");
+                    }
                     Logger?.Info("StorySync: mission started, host=" + _hostName
                         + " (id " + _hostId + ")."
                         + (string.IsNullOrEmpty(_missionDisplayName)
@@ -289,7 +325,15 @@ namespace StorySync.Server
 
                     if (SamePlayer(e.Client, _hostId))
                     {
-                        EndMissionLocked(StorySyncEvents.ReasonEnded);
+                        // v4: mission id + pass state (args 1-2), read
+                        // defensively. A 1-arg (v2/v3) payload still
+                        // works and means PassedUnknown.
+                        int passedState = StorySyncEvents.PassedUnknown;
+                        if (e.Args != null && e.Args.Length >= 3)
+                        {
+                            StorySyncEvents.TryGetInt(e.Args, 2, out passedState);
+                        }
+                        EndMissionLocked(StorySyncEvents.ReasonEnded, passedState);
                         return;
                     }
 
@@ -405,6 +449,10 @@ namespace StorySync.Server
                     // index, the gap is left behind.
                     _connectOrder.RemoveAll(c => c == null || c == client
                         || (id != 0 && PlayerIdOf(c) == id));
+
+                    // v4: drop the leaver's director entry so no stale
+                    // Client reference is kept past the session.
+                    NoteDirectorDisconnectLocked(id);
 
                     if (!wasSessionHost && !wasMissionHost)
                     {
@@ -558,7 +606,8 @@ namespace StorySync.Server
                             ? "" : ", mission: " + _missionDisplayName)
                         + ", started "
                         + _startedAtUtc.ToString("HH:mm:ss") + " UTC."
-                        + " Don't trigger a mission.";
+                        + " Don't trigger a mission."
+                        + DirectorStatusLineLocked();
                 }
                 else if (!string.IsNullOrEmpty(_lastHostName))
                 {
@@ -610,7 +659,10 @@ namespace StorySync.Server
 
         // Ends the active mission: records it, broadcasts, returns to Idle.
         // Callers must hold _lock and have checked _state == Active.
-        private void EndMissionLocked(string reason)
+        // v4: passedState is the host client's REPORTED outcome
+        // (MissionEnded arg 2); callers that have no reported outcome
+        // (abort, host-left) pass PassedUnknown via the default.
+        private void EndMissionLocked(string reason, int passedState = StorySyncEvents.PassedUnknown)
         {
             string endedHost = _hostName;
             int endedId = _hostId;
@@ -624,13 +676,14 @@ namespace StorySync.Server
             _lastEndedAtUtc = DateTime.UtcNow;
             _lastEndedReason = reason;
 
-            // v3: broadcast the stored mission id and a pass state.
-            // Pass/fail is unproven (design §5) — send PassedUnknown
-            // and NEVER claim a pass. The cosmetic push refuses
+            // v3/v4: broadcast the stored mission id and the pass state.
+            // Pass/fail is best-effort until proven on Windows — a
+            // reported PassedPassed is the host client's inference from
+            // the mission globals, and the cosmetic push refuses
             // anything but PassedPassed, so an unknown pass is safe by
             // construction.
             BroadcastAll(StorySyncEvents.MissionEndedBroadcast, endedHost, endedId, reason,
-                endedMissionId, StorySyncEvents.PassedUnknown);
+                endedMissionId, passedState);
             API.SendChatMessage("Mission ended (" + reason + ") — host was "
                 + endedHost + ". You can start a mission now.", null, "StorySync");
             Logger?.Info("StorySync: mission ended (" + reason + "), host was "
@@ -643,6 +696,8 @@ namespace StorySync.Server
             _missionScript = "";
             _missionDisplayName = "";
             _missionProtagonist = "";
+            _parallelCapable = false;
+            ClearDirectorStateLocked();
             _state = MissionState.Idle;
         }
 

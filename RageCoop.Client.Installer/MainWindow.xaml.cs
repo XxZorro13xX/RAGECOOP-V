@@ -5,7 +5,6 @@ using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Reflection;
-using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -187,7 +186,12 @@ namespace RageCoop.Client.Installer
         // Minimum SHVDN the client was built against (bundled libs version).
         // Anything older breaks script loading (e.g. 3.7.0.110 throws a
         // NullReferenceException in GTA.Script..ctor for every script).
-        private static readonly Version MinShvdnVersion = new Version(3, 7, 0, 188);
+        // Pinned SHVDN version: .206's loader crashes on some machines
+        // (the test rig), .188 works — so the installer always installs
+        // .188 until the pin is deliberately lifted. Exact match: any
+        // other version present gets replaced.
+        private static readonly Version PinnedShvdnVersion = new Version(3, 7, 0, 188);
+        private const string PinnedShvdnZipUrl = "https://github.com/scripthookvdotnet/scripthookvdotnet-nightly/releases/download/v3.7.0-nightly.188/ScriptHookVDotNet-v3.7.0-nightly.188.zip";
         private static readonly Version MinLemonVersion = new Version(2, 2, 0, 0);
 
         // Installer log, next to the installer exe (NOT in the game folder,
@@ -329,7 +333,7 @@ namespace RageCoop.Client.Installer
         {
             bool needDotNet = !IsNet48OrLater();
             bool needShv = !File.Exists(shvPath) || !ScriptHookMatchesGame(root, shvPath);
-            bool needShvdn = !File.Exists(shvdnPath) || GetVer(shvdnPath) < MinShvdnVersion;
+            bool needShvdn = !File.Exists(shvdnPath) || GetVer(shvdnPath) != PinnedShvdnVersion;
             bool needLemon = !File.Exists(lemonPath) || GetVer(lemonPath) < MinLemonVersion;
 
             Log("Found: .NET 4.8 present=" + !needDotNet + ", ScriptHookV=" + TryVer(shvPath) + ", SHVDN=" + TryVer(shvdnPath) + ", LemonUI=" + TryVer(lemonPath));
@@ -344,7 +348,7 @@ namespace RageCoop.Client.Installer
             var missing = new List<string>();
             if (needDotNet) { missing.Add(".NET Framework 4.8 runtime"); }
             if (needShv) { missing.Add("ScriptHookV (matching your game build)"); }
-            if (needShvdn) { missing.Add("ScriptHookVDotNet nightly"); }
+            if (needShvdn) { missing.Add("ScriptHookVDotNet .188"); }
             if (needLemon) { missing.Add("LemonUI 2.2"); }
             if (MessageBox.Show("RAGECOOP needs the following first:\n\n- " + string.Join("\n- ", missing) +
                 "\n\nDownload and install them automatically?", "One-click setup", MessageBoxButton.YesNo) != MessageBoxResult.Yes)
@@ -465,45 +469,41 @@ namespace RageCoop.Client.Installer
 
         private void InstallShvdnNightly(string root)
         {
-            UpdateStatus("Finding latest ScriptHookVDotNet nightly");
-            string zipUrl = null;
-            try
-            {
-                var json = HttpHelper.DownloadString("https://api.github.com/repos/scripthookvdotnet/scripthookvdotnet-nightly/releases/latest");
-                var m = Regex.Match(json, "\"browser_download_url\"\\s*:\\s*\"(?<url>https://[^\"]+\\.zip)\"");
-                if (m.Success) { zipUrl = m.Groups["url"].Value; }
-            }
-            catch { /* fall through to the manual fallback below */ }
-            if (zipUrl == null)
-            {
-                MessageBox.Show("Could not find the latest ScriptHookVDotNet nightly. Download it from https://github.com/scripthookvdotnet/scripthookvdotnet-nightly/releases and copy ScriptHookVDotNet3.dll and the loader .asi into the game folder, then run this installer again.");
-                Process.Start("https://github.com/scripthookvdotnet/scripthookvdotnet-nightly/releases");
-                Environment.Exit(1);
-            }
-            UpdateStatus("Downloading ScriptHookVDotNet nightly");
-            Log("Latest SHVDN nightly: " + zipUrl);
+            // Pinned to .188 (see PinnedShvdnVersion): newer nightlies
+            // are NOT fetched — .206's loader crashes on some machines.
+            string zipUrl = PinnedShvdnZipUrl;
+            UpdateStatus("Downloading ScriptHookVDotNet .188");
+            Log("Pinned SHVDN (.188): " + zipUrl);
             var work = NewTempDir();
             try
             {
                 var zip = Path.Combine(work, "shvdn.zip");
                 HttpHelper.DownloadFile(zipUrl, zip, (p) => UpdateStatus("Downloading ScriptHookVDotNet " + p + "%"));
                 Log("SHVDN download: " + new FileInfo(zip).Length + " bytes, valid zip: " + HttpHelper.IsZipFile(zip));
-                if (!HttpHelper.IsZipFile(zip)) { DownloadFailedManual("ScriptHookVDotNet nightly", "https://github.com/scripthookvdotnet/scripthookvdotnet-nightly/releases"); }
+                if (!HttpHelper.IsZipFile(zip)) { DownloadFailedManual("ScriptHookVDotNet .188", "https://github.com/scripthookvdotnet/scripthookvdotnet-nightly/releases/tag/v3.7.0-nightly.188"); }
                 try { ZipFile.ExtractToDirectory(zip, work); }
-                catch (InvalidDataException) { DownloadFailedManual("ScriptHookVDotNet nightly", "https://github.com/scripthookvdotnet/scripthookvdotnet-nightly/releases"); }
+                catch (InvalidDataException) { DownloadFailedManual("ScriptHookVDotNet .188", "https://github.com/scripthookvdotnet/scripthookvdotnet-nightly/releases/tag/v3.7.0-nightly.188"); }
                 CopyFound(FindInDir(work, "ScriptHookVDotNet3.dll"), Path.Combine(root, "ScriptHookVDotNet3.dll"));
                 CopyFound(FindInDir(work, "ScriptHookVDotNet2.dll"), Path.Combine(root, "ScriptHookVDotNet2.dll"));
-                // Loader .asi — new nightlies call it ScriptHookVDotNet-Loader.asi.
+                // Core assembly, split out of the loader at nightly .196
+                // (the Loader.asi loads it). Older zips such as .188 don't
+                // have it — CopyFound just skips them.
+                CopyFound(FindInDir(work, "ScriptHookVDotNet.dll"), Path.Combine(root, "ScriptHookVDotNet.dll"));
+                // Loader .asi — the pinned .188 zip has ScriptHookVDotNet.asi
+                // (its core is inside it); newer nightlies split the loader
+                // into ScriptHookVDotNet-Loader.asi + a separate core DLL.
                 // Copy whichever name the zip has, then make sure only one
                 // loader remains: having both .asi files loads SHVDN twice
                 // and breaks every script (NullReferenceException in
-                // GTA.Script..ctor, garbled console).
+                // GTA.Script..ctor, garbled console). For the pinned .188,
+                // the .asi is the right one — a leftover -Loader.asi (from
+                // a .206 install) must go, not the .asi.
                 CopyFound(FindInDir(work, "ScriptHookVDotNet-Loader.asi"), Path.Combine(root, "ScriptHookVDotNet-Loader.asi"));
                 CopyFound(FindInDir(work, "ScriptHookVDotNet.asi"), Path.Combine(root, "ScriptHookVDotNet.asi"));
                 if (File.Exists(Path.Combine(root, "ScriptHookVDotNet-Loader.asi")) && File.Exists(Path.Combine(root, "ScriptHookVDotNet.asi")))
                 {
-                    File.Delete(Path.Combine(root, "ScriptHookVDotNet.asi"));
-                    Log("Deleted old ScriptHookVDotNet.asi (both loaders were present).");
+                    File.Delete(Path.Combine(root, "ScriptHookVDotNet-Loader.asi"));
+                    Log("Deleted ScriptHookVDotNet-Loader.asi (pinned .188 uses ScriptHookVDotNet.asi; both loaders were present).");
                 }
                 // .ini only if the user doesn't have one — never overwrite
                 // their settings (the timeout tweak is applied below).
@@ -531,10 +531,14 @@ namespace RageCoop.Client.Installer
                 for (var i = 0; i < lines.Count; i++)
                 {
                     var t = lines[i].Trim();
-                    if (t.StartsWith(key + "=", StringComparison.OrdinalIgnoreCase))
+                    // Tolerate spaces around '=' (hand-edited inis) so we
+                    // don't append a duplicate key line next to one the
+                    // exact match missed.
+                    var eq = t.IndexOf('=');
+                    if (eq > 0 && string.Equals(t.Substring(0, eq).Trim(), key, StringComparison.OrdinalIgnoreCase))
                     {
                         found = true;
-                        if (int.TryParse(t.Substring(key.Length + 1), out var v) && v >= 15000) { return; }
+                        if (int.TryParse(t.Substring(eq + 1).Trim(), out var v) && v >= 15000) { return; }
                         lines[i] = key + "=15000";
                     }
                 }
@@ -583,7 +587,11 @@ namespace RageCoop.Client.Installer
 
         private Version GetVer(string location)
         {
-            return Version.Parse(FileVersionInfo.GetVersionInfo(location).FileVersion);
+            // A DLL without version info parses as 0.0.0.0, so the caller
+            // treats it as "not the pinned version" and replaces it
+            // instead of crashing on a null FileVersion.
+            var ver = FileVersionInfo.GetVersionInfo(location).FileVersion;
+            return string.IsNullOrEmpty(ver) ? new Version(0, 0, 0, 0) : Version.Parse(ver);
         }
 
         private byte[] getLemon()

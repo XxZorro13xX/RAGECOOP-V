@@ -296,11 +296,15 @@ namespace StorySync
         //    string protagonist)
         //   The v3 fields are args 6-9; a v2 payload has only args 0-5.
         //
-        // NOTE (follow-up, not done in this prototype): MissionSyncServer.cs
-        // does not yet populate or relay the v3 fields — it still sends the
-        // v2 arg counts. Wiring the server to carry mission identity +
-        // outcome is a defined follow-up (see PROTOTYPE.md); the client
-        // code above already reads the extended layouts defensively.
+        // NOTE (corrected 2026-12-03, v4): the claim below was STALE.
+        // MissionSyncServer.cs DOES populate and relay the v3 fields:
+        // OnMissionStartRequest reads args 2-5 (missionId, script,
+        // display name, protagonist) and stores them with the mission
+        // state, MissionStarted broadcasts them, MissionState carries
+        // them to late joiners, and MissionEndedBroadcast carries the
+        // mission id + a pass state (PassedUnknown until a v4 client
+        // reports a real outcome — see the v4 section). The server
+        // still does NOT verify the identity against MissionScripts.cs.
         // No new event types for ghost join/leave: ghost state is driven
         // client-side by the extended MissionStarted / MissionEnded /
         // MissionState. A future ObjectiveUpdate event is reserved but not
@@ -317,5 +321,113 @@ namespace StorySync
         public const int PassedUnknown = -1;
         public const int PassedFailed = 0;
         public const int PassedPassed = 1;
+
+        // ---- v4: parallel instances (design FULL-INTEGRATION-RESEARCH.md §2-§4) ----
+        // Added 2026-12-03 for StorySync v4. NOTHING above this block was
+        // changed except the stale v3 NOTE (corrected above): the v2/v3
+        // event names, hashes, and payload layouts are untouched, and
+        // every v4 field is APPENDED to its payload so old clients/servers
+        // keep working — readers must treat the new args as optional
+        // (check e.Args.Length first, as the v2/v3 handlers do).
+        //
+        // The director (Server/MissionDirector.cs) relays stage, fail,
+        // and car choice between the parallel instances and re-syncs a
+        // lagging instance via CheckpointResync. It cannot set a client's
+        // script stage directly (the stage variable is a script local) —
+        // re-sync goes through the game's own checkpoint-restart
+        // mechanism (Global_102486 + terminate + START_NEW_SCRIPT).
+        //
+        // New event payload layouts:
+        // StageUpdate (client -> server; server relays the SAME payload
+        //   to the other clients):
+        //   (string username, int missionId, int stageIndex,
+        //    int checkpointIndex, string blipSignature)
+        //   stageIndex -1 = unknown. checkpointIndex is the index into
+        //   the profile's Checkpoints array (armenian1: 0=CHOOSE_CAR,
+        //   1=CHASE_MID_POINT, 2=LOSE_COPS, 3=GO_TO_HOUSE), -1 = unknown.
+        //   blipSignature "" when unknown, else the compact
+        //   "sprite:type:x,y,z:model" signature of the mission-objective
+        //   blip (FULL-INTEGRATION-RESEARCH.md §4.2).
+        // MissionFailed (client -> server; server relays to other clients):
+        //   (string username, int missionId, int failCode, int checkpointIndex)
+        //   failCode -1 = unknown; checkpointIndex is the reporter's last
+        //   known checkpoint, -1 = unknown.
+        // CarChoice (client -> server; server relays to other clients):
+        //   (string username, int missionId, int carChoice)
+        //   carChoice is the RAW Global_98895 value for armenian1 (the
+        //   exact values are UNVERIFIED in-game — see MissionProfiles.cs).
+        // CheckpointResync (server -> ONE client):
+        //   (string targetUsername, int missionId, int checkpointIndex)
+        //   targetUsername is the recipient's own username, so the client
+        //   can check the resync is for it. Sent only to a client the
+        //   director judges behind (see MissionDirector.cs).
+        //
+        // EXTENDED payloads (append-only — the new args live at the end):
+        // MissionEnded (client -> server):
+        //   (string username, int missionId, int passedState)
+        //   missionId / passedState are args 1-2. A 1-arg (v2/v3) payload
+        //   still works: the server treats it as unknown mission /
+        //   PassedUnknown. passedState uses the PassedUnknown /
+        //   PassedFailed / PassedPassed constants above, and the server
+        //   relays the REPORTED value in MissionEndedBroadcast instead of
+        //   always sending PassedUnknown.
+        // MissionStartRequest (client -> server, host only):
+        //   (string username, Vector3 position,
+        //    int missionId, string missionScript, string displayName,
+        //    string protagonist, int parallelCapable)
+        //   parallelCapable is arg 6: 1 when the host client has a
+        //   parallel profile for this mission, else 0. A 6-arg (v3)
+        //   request still works and means parallelCapable = 0.
+        // MissionStarted (server -> other clients):
+        //   (string hostUsername, int hostPlayerId,
+        //    int missionId, string missionScript, string displayName,
+        //    string protagonist, int parallelCapable)
+        //   parallelCapable is arg 6, stored by the server with the
+        //   mission state. When it is 1, non-hosts join in parallel
+        //   (run the same mission script themselves) instead of being
+        //   told not to trigger a mission.
+
+        // ---- Client -> Server (v4) ----
+        public const string StageUpdateName = "StorySync.StageUpdate";
+        public const string MissionFailedName = "StorySync.MissionFailed";
+        public const string CarChoiceName = "StorySync.CarChoice";
+
+        // ---- Server -> Client (v4) ----
+        public const string CheckpointResyncName = "StorySync.CheckpointResync";
+
+        public static readonly int StageUpdate = CustomEvents.Hash(StageUpdateName);
+        public static readonly int MissionFailed = CustomEvents.Hash(MissionFailedName);
+        public static readonly int CarChoice = CustomEvents.Hash(CarChoiceName);
+        public static readonly int CheckpointResync = CustomEvents.Hash(CheckpointResyncName);
+
+        // v4: parallel-capable flag values (MissionStartRequest arg 6 /
+        // MissionStarted arg 6). Convenience constants only — the wire
+        // carries a plain int, 1 = parallel-capable, 0 = not.
+        public const int ParallelCapableNo = 0;
+        public const int ParallelCapableYes = 1;
+
+        // v4: unknown stage / checkpoint (StageUpdate args 2-3, and the
+        // parallel client's local checkpoint tracking). -1 means "not
+        // observed yet" — never "stage 0" or "checkpoint 0". Added by
+        // the client-side v4 work (2026-12-03); the v4 section above
+        // documents -1 inline but had no named constants.
+        public const int StageUnknown = -1;
+        public const int CheckpointUnknown = -1;
+
+        // v4 note — MissionState parallelCapable (client-side addition,
+        // 2026-12-03): the v4 contract extends MissionState with
+        // parallelCapable as arg 10 (after the v3 identity args 6-9),
+        // so a late joiner learns the capability the same way a
+        // MissionStarted recipient does (arg 6 there). A v3 payload has
+        // only args 0-9 — readers must treat arg 10 as optional.
+        // v4 note — CheckpointResync origin (CORRECTED 2026-12-03
+        // after reading the server side): the director originates it.
+        // Server/MissionDirector.cs CheckResyncLocked decides (>1
+        // checkpoint behind, fresh report within 60 s, one resync per
+        // client per 30 s) and sends it to the lagging client.
+        // Clients must NOT send CheckpointResync — MissionSyncServer
+        // registers no handler for a client-sent one, so it would be
+        // dropped. An earlier draft of the client had the host send it;
+        // that was wrong and was removed.
     }
 }

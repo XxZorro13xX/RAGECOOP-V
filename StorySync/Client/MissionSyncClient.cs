@@ -82,6 +82,7 @@ namespace StorySync.Client
         private CutsceneSync _cutsceneSync;
         private SpawnParking _spawnParking;
         private SharedMissionClient _sharedMission; // v3
+        private ParallelMissionClient _parallel; // v4
 
         private readonly HashSet<string> _loggedOnce = new HashSet<string>();
 
@@ -97,6 +98,13 @@ namespace StorySync.Client
                 API.RegisterCustomEventHandler(StorySyncEvents.MissionState, OnMissionState);
                 API.RegisterCustomEventHandler(StorySyncEvents.HostAssigned, OnHostAssigned);
                 API.RegisterCustomEventHandler(StorySyncEvents.HostChanged, OnHostChanged);
+                // v4: parallel instances — StageUpdate / MissionFailed /
+                // CarChoice relayed between parallel clients, and
+                // CheckpointResync routed to one client.
+                API.RegisterCustomEventHandler(StorySyncEvents.StageUpdate, OnStageUpdate);
+                API.RegisterCustomEventHandler(StorySyncEvents.MissionFailed, OnMissionFailedEvent);
+                API.RegisterCustomEventHandler(StorySyncEvents.CarChoice, OnCarChoice);
+                API.RegisterCustomEventHandler(StorySyncEvents.CheckpointResync, OnCheckpointResync);
 
                 API.Events.OnTick += OnTick;
 
@@ -157,6 +165,31 @@ namespace StorySync.Client
                 {
                     LogOnce("shared-init", "StorySync: SharedMissionClient setup failed: " + ex);
                 }
+                // v4: parallel-mission teammate. Same pattern as the v3
+                // setup above: direct LogInfo + a username provider that
+                // must never throw. It takes the CutsceneSync instance so
+                // it can set CutsceneSync.ParallelMode on join/leave.
+                try
+                {
+                    _parallel = new ParallelMissionClient(
+                        LogInfo,
+                        () =>
+                        {
+                            try
+                            {
+                                return API.Config.Username ?? "";
+                            }
+                            catch (Exception)
+                            {
+                                return "";
+                            }
+                        },
+                        _cutsceneSync);
+                }
+                catch (Exception ex)
+                {
+                    LogOnce("parallel-init", "StorySync: ParallelMissionClient setup failed: " + ex);
+                }
 
                 Logger?.Info("StorySync client loaded: watching for mission starts.");
             }
@@ -213,9 +246,21 @@ namespace StorySync.Client
             {
                 LogOnce("shared-stop", "StorySync: SharedMissionClient.Stop failed: " + ex);
             }
+            try
+            {
+                if (_parallel != null)
+                {
+                    _parallel.Stop();
+                }
+            }
+            catch (Exception ex)
+            {
+                LogOnce("parallel-stop", "StorySync: ParallelMissionClient.Stop failed: " + ex);
+            }
             _cutsceneSync = null;
             _spawnParking = null;
             _sharedMission = null;
+            _parallel = null;
         }
 
         // ------------------------------------------------------------------
@@ -286,6 +331,17 @@ namespace StorySync.Client
                 {
                     LogOnce("shared-tick", "StorySync: SharedMissionClient.Tick failed: " + ex);
                 }
+                try
+                {
+                    if (_parallel != null)
+                    {
+                        _parallel.Tick();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    LogOnce("parallel-tick", "StorySync: ParallelMissionClient.Tick failed: " + ex);
+                }
                 UpdateMissionGate();
             }
             catch (Exception ex)
@@ -323,9 +379,12 @@ namespace StorySync.Client
             // server has not heard about this active period.)
             // v3 ghost guard: a ghost-joined client's flag is the
             // ghost flag, not a mission start — never report it.
+            // v4 parallel guard: same shape — a parallel-joined client's
+            // flag is its local instance's, not a fresh start.
             if (current && _wasMissionActive && _amSessionHost && !_startReported
                 && !_pendingEdge.HasValue
-                && (_sharedMission == null || !_sharedMission.IsGhostJoined))
+                && (_sharedMission == null || !_sharedMission.IsGhostJoined)
+                && (_parallel == null || !_parallel.IsParallelJoined))
             {
                 _pendingEdge = true;
                 _pendingSinceGameTime = now;
@@ -391,7 +450,11 @@ namespace StorySync.Client
 
             if (toSend)
             {
-                if (_amSessionHost)
+                // v4: while parallel-joined, the flag edge is the local
+                // instance's — the parallel client owns the mission
+                // lifecycle (it sends the extended MissionEnded). Never
+                // report it as a fresh start.
+                if (_amSessionHost && (_parallel == null || !_parallel.IsParallelJoined))
                 {
                     SendMissionStart();
                 }
@@ -406,7 +469,10 @@ namespace StorySync.Client
             }
             else
             {
-                if (_amMissionHost)
+                // v4: while parallel-joined, the parallel client sends
+                // the extended MissionEnded with the inferred outcome —
+                // never send the bare v2 MissionEnded as well.
+                if (_amMissionHost && (_parallel == null || !_parallel.IsParallelJoined))
                 {
                     // Only the mission host's end matters: it ends
                     // the lock. (A transfer target learns it is host
@@ -461,11 +527,56 @@ namespace StorySync.Client
                 string missionScript = started != null ? started.ScriptName : "";
                 string displayName = started != null ? started.DisplayName : "";
                 string protagonist = started != null ? started.Protagonist : "";
+                // v4: the story table has no S&F missions, so a tonya
+                // host would report missionId -1 and the non-host could
+                // never resolve the profile. Fall back to scanning the
+                // parallel profiles (same thread-count native).
+                if (started == null)
+                {
+                    MissionProfile parallelProfile =
+                        ParallelMissionClient.IdentifyRunningParallelMission();
+                    if (parallelProfile != null)
+                    {
+                        missionId = ParallelMissionClient.ProfileMissionId(parallelProfile);
+                        missionScript = parallelProfile.ScriptName;
+                        displayName = parallelProfile.DisplayName;
+                        protagonist = parallelProfile.Protagonist;
+                    }
+                }
+                // v4: parallelCapable (arg 6) — 1 when the identified
+                // mission has a parallel profile, else 0. A v3 server
+                // ignores the extra arg.
+                int parallelCapable = 0;
+                try
+                {
+                    parallelCapable = !string.IsNullOrEmpty(missionScript)
+                        && MissionProfiles.HasParallelProfile(missionScript)
+                        ? StorySyncEvents.ParallelCapableYes : StorySyncEvents.ParallelCapableNo;
+                }
+                catch (Exception ex)
+                {
+                    LogOnce("parallelcapable", "StorySync: parallel-capability check failed: " + ex);
+                }
                 API.SendCustomEvent(StorySyncEvents.MissionStartRequest, username, pos,
-                    missionId, missionScript, displayName, protagonist);
+                    missionId, missionScript, displayName, protagonist, parallelCapable);
                 _wasMissionActive = true;
                 _startReported = true;
                 _lastSentGameTime = Game.GameTime;
+                // v4: the host enters parallel mode for a parallel-capable
+                // mission (no switch/teleport/instance — its own trigger
+                // started the script). If the server later denies the
+                // start, OnMissionDenied leaves parallel mode again.
+                if (parallelCapable == StorySyncEvents.ParallelCapableYes && _parallel != null)
+                {
+                    try
+                    {
+                        _parallel.HandleHostMissionStart(missionId, missionScript, displayName, protagonist);
+                    }
+                    catch (Exception ex)
+                    {
+                        LogOnce("parallel-hoststart", "StorySync: ParallelMissionClient.HandleHostMissionStart failed: " + ex);
+                    }
+                }
             }
             catch (Exception ex)
             {
@@ -561,6 +672,24 @@ namespace StorySync.Client
                 _lockedHostId = hostId;
                 UpdateMissionGate();
 
+                // v4: a deny means I am not the mission host after all —
+                // leave parallel mode if it was entered optimistically
+                // in SendMissionStart (host-mode entry).
+                API.QueueAction(() =>
+                {
+                    try
+                    {
+                        if (_parallel != null)
+                        {
+                            _parallel.LeaveParallelMode("mission denied");
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        LogOnce("parallel-denied", "StorySync: ParallelMissionClient.LeaveParallelMode failed: " + ex);
+                    }
+                });
+
                 // If my own flag is already true, my mission is already
                 // running locally — the deny could not stop it. Say so.
                 bool alreadyInMission = _wasMissionActive;
@@ -615,10 +744,13 @@ namespace StorySync.Client
                 // v3: extended identity (args 2-5), read defensively.
                 // A 2-arg (v2) payload means "unknown identity" — ghost
                 // join still proceeds. Handle* runs on the script thread.
+                // v4: parallelCapable (arg 6), read defensively; a
+                // 6-arg (v3) payload means "unknown capability" (0).
                 int missionId = StorySyncEvents.MissionIdUnknown;
                 string missionScript = "";
                 string displayName = "";
                 string protagonist = "";
+                int parallelCapable = StorySyncEvents.ParallelCapableNo;
                 if (e.Args.Length >= 6)
                 {
                     StorySyncEvents.TryGetInt(e.Args, 2, out missionId);
@@ -626,11 +758,26 @@ namespace StorySync.Client
                     StorySyncEvents.TryGetString(e.Args, 4, out displayName);
                     StorySyncEvents.TryGetString(e.Args, 5, out protagonist);
                 }
+                if (e.Args.Length >= 7)
+                {
+                    StorySyncEvents.TryGetInt(e.Args, 6, out parallelCapable);
+                }
                 API.QueueAction(() =>
                 {
                     try
                     {
-                        if (_sharedMission != null)
+                        // v4: route to parallel FIRST — it decides
+                        // parallel vs ghost. When it takes the mission it
+                        // must suppress the ghost join for that mission,
+                        // so the ghost call only runs when parallel
+                        // returns false.
+                        bool tookParallel = false;
+                        if (_parallel != null)
+                        {
+                            tookParallel = _parallel.TryHandleMissionStarted(hostName, hostId,
+                                missionId, missionScript, displayName, protagonist, parallelCapable);
+                        }
+                        if (!tookParallel && _sharedMission != null)
                         {
                             _sharedMission.HandleMissionStarted(hostName, hostId,
                                 missionId, missionScript, displayName, protagonist);
@@ -645,6 +792,13 @@ namespace StorySync.Client
                 {
                     try
                     {
+                        // In parallel mode the player is about to start
+                        // their own instance — "don't trigger one" would
+                        // be the wrong advice.
+                        if (_parallel != null && _parallel.IsParallelJoined)
+                        {
+                            return;
+                        }
                         GTA.UI.Notification.Show("~y~StorySync:~s~ " + hostName
                             + " started a mission. Don't trigger one.");
                     }
@@ -707,6 +861,18 @@ namespace StorySync.Client
                     }
                     try
                     {
+                        if (_parallel != null)
+                        {
+                            _parallel.HandleMissionEnded(hostName, hostId,
+                                reason, missionId, passedState);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        LogOnce("parallel-ended", "StorySync: ParallelMissionClient.HandleMissionEnded failed: " + ex);
+                    }
+                    try
+                    {
                         if (_sharedMission != null)
                         {
                             _sharedMission.HandleMissionEnded(hostName, hostId,
@@ -763,6 +929,17 @@ namespace StorySync.Client
 
                 API.QueueAction(() =>
                 {
+                    try
+                    {
+                        if (_parallel != null)
+                        {
+                            _parallel.HandleMissionHostTransferred(oldHost, newHost, newHostId);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        LogOnce("parallel-transfer", "StorySync: ParallelMissionClient.HandleMissionHostTransferred failed: " + ex);
+                    }
                     try
                     {
                         if (_sharedMission != null)
@@ -870,10 +1047,13 @@ namespace StorySync.Client
                 // A 6-arg (v2) payload means "unknown identity" — a late
                 // joiner ghost-joins without a label or protagonist
                 // switch. Handle* runs on the script thread.
+                // v4: parallelCapable (arg 10), read defensively; a
+                // 10-arg (v3) payload means "unknown capability" (0).
                 int missionId = StorySyncEvents.MissionIdUnknown;
                 string missionScript = "";
                 string displayName = "";
                 string protagonist = "";
+                int parallelCapable = StorySyncEvents.ParallelCapableNo;
                 if (e.Args.Length >= 10)
                 {
                     StorySyncEvents.TryGetInt(e.Args, 6, out missionId);
@@ -881,11 +1061,24 @@ namespace StorySync.Client
                     StorySyncEvents.TryGetString(e.Args, 8, out displayName);
                     StorySyncEvents.TryGetString(e.Args, 9, out protagonist);
                 }
+                if (e.Args.Length >= 11)
+                {
+                    StorySyncEvents.TryGetInt(e.Args, 10, out parallelCapable);
+                }
                 API.QueueAction(() =>
                 {
                     try
                     {
-                        if (_sharedMission != null)
+                        // v4: route to parallel FIRST (same decision as
+                        // MissionStarted); ghost only when parallel
+                        // returns false.
+                        bool tookParallel = false;
+                        if (_parallel != null)
+                        {
+                            tookParallel = _parallel.TryHandleMissionState(state, hostName, hostId,
+                                missionId, missionScript, displayName, protagonist, parallelCapable);
+                        }
+                        if (!tookParallel && _sharedMission != null)
                         {
                             _sharedMission.HandleMissionState(state, hostName, hostId,
                                 missionId, missionScript, displayName, protagonist);
@@ -1021,6 +1214,177 @@ namespace StorySync.Client
             catch (Exception ex)
             {
                 LogOnce("hostchanged", "StorySync: OnHostChanged failed: " + ex);
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // v4 parallel events (background thread: parse, then QueueAction
+        // into ParallelMissionClient, same discipline as the v2/v3
+        // handlers above).
+        // ------------------------------------------------------------------
+
+        private void OnStageUpdate(CustomEventReceivedArgs e)
+        {
+            try
+            {
+                string username;
+                int missionId;
+                int stageIndex;
+                int checkpointIndex;
+                string blipSignature;
+                if (e == null || e.Args == null || e.Args.Length < 5
+                    || !StorySyncEvents.TryGetString(e.Args, 0, out username)
+                    || !StorySyncEvents.TryGetInt(e.Args, 1, out missionId)
+                    || !StorySyncEvents.TryGetInt(e.Args, 2, out stageIndex)
+                    || !StorySyncEvents.TryGetInt(e.Args, 3, out checkpointIndex)
+                    || !StorySyncEvents.TryGetString(e.Args, 4, out blipSignature))
+                {
+                    LogOnce("stageupdate-args", "StorySync: StageUpdate had bad args, ignoring.");
+                    return;
+                }
+                string u = username;
+                int m = missionId;
+                int s = stageIndex;
+                int c = checkpointIndex;
+                string b = blipSignature;
+                API.QueueAction(() =>
+                {
+                    try
+                    {
+                        if (_parallel != null)
+                        {
+                            _parallel.HandleStageUpdate(u, m, s, c, b);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        LogOnce("parallel-stageupdate", "StorySync: ParallelMissionClient.HandleStageUpdate failed: " + ex);
+                    }
+                });
+            }
+            catch (Exception ex)
+            {
+                LogOnce("stageupdate", "StorySync: OnStageUpdate failed: " + ex);
+            }
+        }
+
+        private void OnMissionFailedEvent(CustomEventReceivedArgs e)
+        {
+            try
+            {
+                string username;
+                int missionId;
+                int failCode;
+                int checkpointIndex;
+                if (e == null || e.Args == null || e.Args.Length < 4
+                    || !StorySyncEvents.TryGetString(e.Args, 0, out username)
+                    || !StorySyncEvents.TryGetInt(e.Args, 1, out missionId)
+                    || !StorySyncEvents.TryGetInt(e.Args, 2, out failCode)
+                    || !StorySyncEvents.TryGetInt(e.Args, 3, out checkpointIndex))
+                {
+                    LogOnce("missionfailed-args", "StorySync: MissionFailed had bad args, ignoring.");
+                    return;
+                }
+                string u = username;
+                int m = missionId;
+                int f = failCode;
+                int c = checkpointIndex;
+                API.QueueAction(() =>
+                {
+                    try
+                    {
+                        if (_parallel != null)
+                        {
+                            _parallel.HandleMissionFailed(u, m, f, c);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        LogOnce("parallel-missionfailed", "StorySync: ParallelMissionClient.HandleMissionFailed failed: " + ex);
+                    }
+                });
+            }
+            catch (Exception ex)
+            {
+                LogOnce("missionfailed", "StorySync: OnMissionFailedEvent failed: " + ex);
+            }
+        }
+
+        private void OnCarChoice(CustomEventReceivedArgs e)
+        {
+            try
+            {
+                string username;
+                int missionId;
+                int carChoice;
+                if (e == null || e.Args == null || e.Args.Length < 3
+                    || !StorySyncEvents.TryGetString(e.Args, 0, out username)
+                    || !StorySyncEvents.TryGetInt(e.Args, 1, out missionId)
+                    || !StorySyncEvents.TryGetInt(e.Args, 2, out carChoice))
+                {
+                    LogOnce("carchoice-args", "StorySync: CarChoice had bad args, ignoring.");
+                    return;
+                }
+                string u = username;
+                int m = missionId;
+                int c = carChoice;
+                API.QueueAction(() =>
+                {
+                    try
+                    {
+                        if (_parallel != null)
+                        {
+                            _parallel.HandleCarChoice(u, m, c);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        LogOnce("parallel-carchoice", "StorySync: ParallelMissionClient.HandleCarChoice failed: " + ex);
+                    }
+                });
+            }
+            catch (Exception ex)
+            {
+                LogOnce("carchoice", "StorySync: OnCarChoice failed: " + ex);
+            }
+        }
+
+        private void OnCheckpointResync(CustomEventReceivedArgs e)
+        {
+            try
+            {
+                string targetUsername;
+                int missionId;
+                int checkpointIndex;
+                if (e == null || e.Args == null || e.Args.Length < 3
+                    || !StorySyncEvents.TryGetString(e.Args, 0, out targetUsername)
+                    || !StorySyncEvents.TryGetInt(e.Args, 1, out missionId)
+                    || !StorySyncEvents.TryGetInt(e.Args, 2, out checkpointIndex))
+                {
+                    LogOnce("resync-args", "StorySync: CheckpointResync had bad args, ignoring.");
+                    return;
+                }
+                string t = targetUsername;
+                int m = missionId;
+                int c = checkpointIndex;
+                API.QueueAction(() =>
+                {
+                    try
+                    {
+                        if (_parallel != null)
+                        {
+                            _parallel.HandleCheckpointResync(t, m, c);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        LogOnce("parallel-resync", "StorySync: ParallelMissionClient.HandleCheckpointResync failed: " + ex);
+                    }
+                });
+            }
+            catch (Exception ex)
+            {
+                LogOnce("resync", "StorySync: OnCheckpointResync failed: " + ex);
             }
         }
 

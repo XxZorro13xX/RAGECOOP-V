@@ -127,6 +127,85 @@ namespace RageCoop.Client
         /// </summary>
         public static volatile int MissionHostPlayerId;
 
+        // ------------------------------------------------------------------
+        // v4: parallel mode (StorySync v4, FULL-INTEGRATION-RESEARCH.md §5).
+        // Set from StorySync.Client (ParallelMissionClient.Enter/Leave
+        // ParallelMode) via UpdateParallelState. When ParallelActive, the
+        // gate's pickup/filter sites must NOT shadow and NOT delete
+        // entities whose model hash is in the offset set — they pass
+        // through to normal sync pickup after the offset enforcer moves
+        // them (ParallelMissionClient.EnforceOffsets). Peds + recording-
+        // driven vehicles keep the existing shadow path (their models
+        // are not in the offset set). DELETE_ALLOWED is UNCHANGED:
+        // deletion is still only for rogue local missions, no shared
+        // mission active — parallel mode does not widen deletion.
+        // ------------------------------------------------------------------
+
+        /// <summary>
+        /// True while this client is parallel-joined to a mission
+        /// (host or non-host). Source: ParallelMissionClient.
+        /// </summary>
+        public static volatile bool ParallelActive;
+
+        // Model hashes of the active profile's offset vehicles
+        // (armenian1: ninef2 / rapidgt2 / buffalo; tonya1-5: towtruck).
+        // Written by UpdateParallelState on the script thread, read on
+        // EntityPool's tick; the reference assignment is atomic and the
+        // ParallelActive flag gates every read.
+        private static int[] _parallelOffsetModelHashes = new int[0];
+
+        /// <summary>
+        /// Set the parallel state from StorySync.Client (called on
+        /// entering / leaving parallel mode). offsetModelHashes is the
+        /// active profile's offset-model hashes (null / empty when
+        /// leaving). Never throws.
+        /// </summary>
+        public static void UpdateParallelState(bool active, int[] offsetModelHashes)
+        {
+            try
+            {
+                _parallelOffsetModelHashes = offsetModelHashes ?? new int[0];
+                ParallelActive = active;
+            }
+            catch (Exception)
+            {
+                // Best effort only; a failed update leaves the old state.
+            }
+        }
+
+        /// <summary>
+        /// True when this model hash is in the active profile's offset
+        /// set AND parallel mode is active. False when parallel mode is
+        /// off (the offset set is meaningless then). Never throws.
+        /// </summary>
+        public static bool IsParallelOffsetModel(int modelHash)
+        {
+            try
+            {
+                if (!ParallelActive)
+                {
+                    return false;
+                }
+                int[] hashes = _parallelOffsetModelHashes;
+                if (hashes == null || hashes.Length == 0)
+                {
+                    return false;
+                }
+                foreach (int h in hashes)
+                {
+                    if (h == modelHash)
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            catch (Exception)
+            {
+                return false; // fail closed: not an offset model
+            }
+        }
+
         // GameTime (Game.GameTime ms) of the last MissionEndedBroadcast,
         // or 0 if no mission has ended since startup.
         private static int _missionEndedGameTime;
@@ -383,6 +462,14 @@ namespace RageCoop.Client
                     // shared mode (caller handles the don't-sync half).
                     return false;
                 }
+                // v4: parallel mode — an offset-model vehicle is NEVER
+                // shadowed. It passes through to normal sync pickup after
+                // the offset enforcer moves it. Do NOT record it in
+                // _unmatched either, or the sweep would re-shadow it.
+                if (IsParallelOffsetModel(local.ModelHash))
+                {
+                    return false;
+                }
                 _claimedRemotes.Clear();
                 int matchedRemoteId;
                 MatchDecision decision = TryMatch(local, remotes, out matchedRemoteId);
@@ -471,6 +558,28 @@ namespace RageCoop.Client
                         Unshadow(handle, entity);
                         continue;
                     }
+                    // v4: parallel mode — an offset-model vehicle that
+                    // was shadowed BEFORE parallel mode activated (or
+                    // before its profile was known) is un-hidden now: it
+                    // passes through to normal sync pickup instead.
+                    // The model-hash read is individually guarded so a
+                    // failure here cannot abort the whole sweep.
+                    int modelHash = 0;
+                    bool modelKnown = false;
+                    try
+                    {
+                        modelHash = entity.Model.Hash;
+                        modelKnown = true;
+                    }
+                    catch (Exception)
+                    {
+                        // Best effort; modelKnown stays false.
+                    }
+                    if (modelKnown && IsParallelOffsetModel(modelHash))
+                    {
+                        Unshadow(handle, entity);
+                        continue;
+                    }
                     if (!remoteIds.Contains(entry.RemoteId))
                     {
                         // Matched remote is gone: un-hide — the local copy
@@ -509,6 +618,15 @@ namespace RageCoop.Client
                             continue;
                         }
                         if (IsExcluded(entity))
+                        {
+                            _unmatched.Remove(handle);
+                            continue;
+                        }
+                        // v4: parallel mode — an offset-model vehicle in
+                        // the unmatched set is dropped from it (never
+                        // shadowed): it passes through to normal sync
+                        // pickup instead.
+                        if (IsParallelOffsetModel(local.ModelHash))
                         {
                             _unmatched.Remove(handle);
                             continue;

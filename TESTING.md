@@ -12,11 +12,13 @@ Your local clone is behind `main`. Before building anything locally:
 git pull
 ```
 
-Fork head is `1cbdd03` (Nov 30, 2026). **StorySync v2 is not pushed
-yet** — it lives in `~/workspace/ragecoop-fork/StorySync/` (host
-role, host cutscene broadcast, host-only mission entities,
-join-spawn parking) and goes out in the next release zip once
-pushed with approval. Until then, the release zip below is v1.
+Fork head is past `2915100` (Nov 30, 2026) — StorySync v2 + shared-mission
+v3, plus **StorySync v4 (parallel instances)**: director + spawn
+offsetting/shadowing for armenian1 and the five towing missions
+(tonya1–5), ghost mode as fallback. See `StorySync/PARALLEL-MODE.md`
+for the wire, the profiles, and the D-1–D-10 Windows test list.
+The one-click installer in this push installs SHVDN .188 (pinned —
+the .206 loader crashes on the test rig) and copies the core DLL.
 
 ## 1. Prerequisites (verified)
 

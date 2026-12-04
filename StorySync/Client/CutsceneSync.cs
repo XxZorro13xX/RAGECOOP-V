@@ -202,6 +202,26 @@ namespace StorySync.Client
         private bool _wasMissionActive;
         private int _missionCutsceneIndex;
 
+        // v4 — parallel mode (set by ParallelMissionClient on entering /
+        // leaving parallel mode). DECISION (Dec 3): in parallel mode the
+        // two instances play their own cutscenes concurrently — when
+        // true, HandleBroadcast does NOT auto-play a broadcast cutscene
+        // the local instance is also playing (same name, or an active
+        // local cutscene whose name the watcher could not read). The
+        // shared-skip relay stays active: HandleSkipBroadcast is
+        // unchanged, so a skip by one player still stops the other's
+        // playback. OPEN QUESTION (go/no-go test F11): whether two
+        // clients can play the same cutscene concurrently, and what
+        // happens when the two playbacks skew by a few seconds — this
+        // guard only skips auto-play when the local instance is ALREADY
+        // in a cutscene at broadcast time; if the broadcast arrives
+        // first, v2 auto-play runs and the mission script may then play
+        // the same scene a second time. The watcher still detects local
+        // cutscenes (and still sends CutsceneDetected / CutsceneSkipped)
+        // in parallel mode; the server only honors the session host's
+        // reports, so a non-host's detection is ignored server-side.
+        public bool ParallelMode { get; set; }
+
         public CutsceneSync(Action<string> log, Func<string> usernameProvider)
         {
             _log = log ?? delegate (string s) { };
@@ -509,6 +529,51 @@ namespace StorySync.Client
 
         private void HandleBroadcast(string cutsceneName, string protagonist, Vector3 origin, int durationMs)
         {
+            // v4: parallel mode — the local mission instance is also
+            // playing this cutscene. Do NOT auto-play the broadcast on
+            // top of it: the two instances play their own cutscenes
+            // concurrently (see the ParallelMode note above). The local
+            // cutscene name comes from the watcher (LastDetectedName);
+            // when it is unknown, any active local cutscene suppresses
+            // auto-play — playing a second cutscene over an active one
+            // is worse than skipping a broadcast. When the names are
+            // known and DIFFER, fall through to the v2 behaviour (the
+            // host is in a different scene than this instance).
+            if (ParallelMode)
+            {
+                bool localCutsceneActive = false;
+                try
+                {
+                    localCutsceneActive = Game.IsCutsceneActive;
+                }
+                catch (Exception)
+                {
+                    // Best effort; a failed read does not suppress the broadcast.
+                }
+                if (localCutsceneActive)
+                {
+                    string localName = "";
+                    try
+                    {
+                        localName = _watcher != null ? _watcher.LastDetectedName : "";
+                    }
+                    catch (Exception)
+                    {
+                        // Best effort.
+                    }
+                    bool sameOrUnknown = string.IsNullOrEmpty(localName)
+                        || string.IsNullOrEmpty(cutsceneName)
+                        || string.Equals(localName, cutsceneName, StringComparison.Ordinal);
+                    if (sameOrUnknown)
+                    {
+                        Log("CutsceneSync: parallel mode — local instance is already playing a cutscene"
+                            + (string.IsNullOrEmpty(localName) ? " (name unknown)" : " (" + localName + ")")
+                            + "; not auto-playing broadcast " + cutsceneName + ".");
+                        return;
+                    }
+                }
+            }
+
             // A new broadcast supersedes whatever was pending: a Go
             // that was still counting down, a load still in flight, or
             // a scene already playing (the host has moved on — the old

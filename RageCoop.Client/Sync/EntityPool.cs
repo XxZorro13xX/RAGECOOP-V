@@ -545,7 +545,17 @@ namespace RageCoop.Client
                         // omits the host guard): without !IsMissionHost here, the
                         // host's own mission peds would hit the trailing `continue`
                         // and never sync — the ghost-mode host would be invisible.
-                        if (!IsMissionHostByEitherGate && IsMissionEntity(p.Handle))
+                        // v4: parallel mode — an offset-model vehicle is NOT
+                        // shadowed and NOT deleted here: the whole v3 block is
+                        // skipped and the entity falls through to Add() below,
+                        // syncing normally after the offset enforcer moves it
+                        // (ParallelMissionClient.EnforceOffsets). Peds are never
+                        // in the offset set, so this changes nothing for them;
+                        // the guard is written identically at both pickup sites
+                        // for symmetry. MissionGateV3.TryShadowAtPickup carries
+                        // the same guard as defense-in-depth.
+                        if (!IsMissionHostByEitherGate && IsMissionEntity(p.Handle)
+                            && !MissionGateV3.IsParallelOffsetModel(p.Model.Hash))
                         {
                             if (MissionGateV3.SharedMissionActive && !MissionGateV3.IsMissionHost)
                             {
@@ -631,9 +641,16 @@ namespace RageCoop.Client
                     // native is never called when no mission is active): when
                     // both are false IsDeleteAllowed is false anyway, so the
                     // fall-through outcome is identical with or without it.
+                    // v4: parallel mode — an offset-model vehicle is exempt
+                    // from this cleanup too (explicitness only: while a
+                    // shared mission is active IsDeleteAllowed is already
+                    // false, so nothing here could delete it — but the
+                    // exemption documents that offset models always pass
+                    // through to normal sync, at every gate site).
                     if (c.IsLocal && !c.IsPlayer
                         && (MissionGateV3.SharedMissionActive || MissionGateV3.LocalMissionActive)
-                        && c.MainPed != null && IsMissionEntity(c.MainPed.Handle))
+                        && c.MainPed != null && IsMissionEntity(c.MainPed.Handle)
+                        && !MissionGateV3.IsParallelOffsetModel(c.MainPed.Model.Hash))
                     {
                         if (MissionGateV3.IsDeleteAllowed((int)Game.GameTime))
                         {
@@ -701,7 +718,16 @@ namespace RageCoop.Client
                         // Add() and sync normally. Ambient / parked vehicles are
                         // untouched. (Host guard: see the note on the ped pickup
                         // filter above — the patch note's §2b snippet omits it.)
-                        if (!IsMissionHostByEitherGate && IsMissionEntity(veh.Handle))
+                        // v4: parallel mode — an offset-model vehicle (armenian1:
+                        // ninef2 / rapidgt2 / buffalo; tonya1-5: towtruck) is NOT
+                        // shadowed and NOT deleted here: the whole v3 block is
+                        // skipped and the vehicle falls through to Add() below,
+                        // syncing normally after the offset enforcer moves it.
+                        // Peds + recording-driven vehicles (police3, tanker, chase
+                        // traffic) keep the v3 shadow path — their models are not
+                        // in the offset set.
+                        if (!IsMissionHostByEitherGate && IsMissionEntity(veh.Handle)
+                            && !MissionGateV3.IsParallelOffsetModel(veh.Model.Hash))
                         {
                             if (MissionGateV3.SharedMissionActive && !MissionGateV3.IsMissionHost)
                             {
@@ -801,9 +827,16 @@ namespace RageCoop.Client
                     // mission vehicles and shared-mode pre-lock locals fall through
                     // to normal sync. Same v3-fields perf pre-gate (outcome
                     // identical with or without it — see the ped cleanup note).
+                    // v4: parallel mode — an offset-model vehicle is exempt
+                    // from this cleanup too (explicitness only: while a
+                    // shared mission is active IsDeleteAllowed is already
+                    // false, so nothing here could delete it — but the
+                    // exemption documents that offset models always pass
+                    // through to normal sync, at every gate site).
                     if (v.IsLocal
                         && (MissionGateV3.SharedMissionActive || MissionGateV3.LocalMissionActive)
-                        && v.MainVehicle != null && IsMissionEntity(v.MainVehicle.Handle))
+                        && v.MainVehicle != null && IsMissionEntity(v.MainVehicle.Handle)
+                        && !MissionGateV3.IsParallelOffsetModel(v.MainVehicle.Model.Hash))
                     {
                         if (MissionGateV3.IsDeleteAllowed((int)Game.GameTime))
                         {
@@ -875,6 +908,13 @@ namespace RageCoop.Client
             // arrive / full-sync models land. Wrapped so a failure (e.g. a
             // concurrent pool mutation during the snapshot ToArray) never
             // breaks the EntityPool tick; the next sweep retries.
+            // v4: parallel mode — the sweep call itself is UNCHANGED. The
+            // per-entity parallel decisions live inside MissionGateV3:
+            // Sweep() un-shadows offset-model vehicles shadowed before
+            // parallel mode activated and drops offset models from the
+            // unmatched set, so they pass through to normal sync pickup
+            // instead of being re-matched. Everything else keeps the v3
+            // shadow behaviour.
             if (MissionGateV3.SharedMissionActive && !MissionGateV3.IsMissionHost && Main.Ticked % 30 == 0)
             {
                 try

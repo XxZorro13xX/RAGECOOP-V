@@ -39,9 +39,23 @@
          a second MissionGateV3 type and the gate would silently not work. -->
     <Compile Include="SharedMissionClient.cs" />
     <Compile Include="CompletionPush.cs" />
+    <!-- v4: parallel instances (ParallelMissionClient) + RDR2-pattern
+         teammates (SaveGuard backup, MissionParty UX, RelationshipFix
+         for #88). Do NOT add MissionGateV3.cs here — same rule as v3
+         (it is compiled into RageCoop.Client.dll). -->
+    <Compile Include="ParallelMissionClient.cs" />
+    <Compile Include="SaveGuard.cs" />
+    <Compile Include="MissionParty.cs" />
+    <Compile Include="RelationshipFix.cs" />
     <Compile Include="..\Shared\StorySyncEvents.cs" Link="StorySyncEvents.cs" />
     <Compile Include="..\Shared\CutsceneMap.cs" Link="CutsceneMap.cs" />
     <Compile Include="..\Shared\MissionScripts.cs" Link="MissionScripts.cs" />
+    <!-- v4: parallel-mode per-mission profiles (data only, same Link
+         pattern as MissionScripts.cs). The client uses
+         MissionProfiles.HasParallelProfile / ByScript to decide whether
+         a mission can run in parallel and which entities to offset or
+         shadow. -->
+    <Compile Include="..\Shared\MissionProfiles.cs" Link="MissionProfiles.cs" />
   </ItemGroup>
 
   <ItemGroup>

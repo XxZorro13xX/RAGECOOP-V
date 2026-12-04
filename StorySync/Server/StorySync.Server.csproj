@@ -28,7 +28,14 @@
   <ItemGroup>
     <Compile Include="MissionSyncServer.cs" />
     <Compile Include="CutsceneRelay.cs" />
+    <Compile Include="MissionDirector.cs" />
     <Compile Include="..\Shared\StorySyncEvents.cs" Link="StorySyncEvents.cs" />
+    <!-- v4: MissionProfiles.cs IS linked here (unlike MissionScripts.cs)
+         — it is data only, and the director may look a profile up by
+         script name in a follow-up. The server still never validates
+         mission ids against it; it stores and relays what clients
+         report. -->
+    <Compile Include="..\Shared\MissionProfiles.cs" Link="MissionProfiles.cs" />
     <!-- v3: MissionScripts.cs is deliberately NOT linked here — the
          server stores and relays mission identity as opaque values and
          never validates mission ids (see EntityPool-v3-PATCH-NOTE.md
