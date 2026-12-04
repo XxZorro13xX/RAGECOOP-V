@@ -743,6 +743,14 @@ namespace RageCoop.Client
                                 MissionGateV3.TryShadowAtPickup(local, veh, remotes);
                                 continue; // never sync a mission entity as a non-host
                             }
+                            // v4.2: a protected vehicle (the player's own
+                            // parked personal car) is never deleted by the
+                            // gate — it is not a mission duplicate. Do
+                            // not sync it either.
+                            if (MissionGateV3.IsProtectedVehicle(veh.Handle))
+                            {
+                                continue;
+                            }
                             if (MissionGateV3.IsDeleteAllowed((int)Game.GameTime))
                             {
                                 // The ped pickup loop runs before this loop in the tick, so
@@ -779,7 +787,10 @@ namespace RageCoop.Client
                         }
                         if (VehiclesByID.Count(x => x.Value.IsLocal) > Main.Settings.WorldVehicleSoftLimit)
                         {
-                            if (veh.PopulationType == EntityPopulationType.RandomAmbient || veh.PopulationType == EntityPopulationType.RandomParked)
+                            // v4.2: never soft-limit-delete the player's
+                            // own parked personal car (protected handle).
+                            if ((veh.PopulationType == EntityPopulationType.RandomAmbient || veh.PopulationType == EntityPopulationType.RandomParked)
+                                && !MissionGateV3.IsProtectedVehicle(veh.Handle))
                             {
                                 foreach (var p in veh.Occupants)
                                 {
@@ -833,10 +844,15 @@ namespace RageCoop.Client
                     // false, so nothing here could delete it — but the
                     // exemption documents that offset models always pass
                     // through to normal sync, at every gate site).
+                    // v4.2: a protected vehicle (the player's own parked
+                    // personal car) is exempt the same way — it is never
+                    // a mission duplicate, even if a rogue local mission
+                    // is active (the one case IsDeleteAllowed is true).
                     if (v.IsLocal
                         && (MissionGateV3.SharedMissionActive || MissionGateV3.LocalMissionActive)
                         && v.MainVehicle != null && IsMissionEntity(v.MainVehicle.Handle)
-                        && !MissionGateV3.IsParallelOffsetModel(v.MainVehicle.Model.Hash))
+                        && !MissionGateV3.IsParallelOffsetModel(v.MainVehicle.Model.Hash)
+                        && !MissionGateV3.IsProtectedVehicle(v.MainVehicle.Handle))
                     {
                         if (MissionGateV3.IsDeleteAllowed((int)Game.GameTime))
                         {

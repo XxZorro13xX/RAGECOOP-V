@@ -300,6 +300,14 @@ The v4.1 batch fixes all four; verify each on Windows:
 | D-14 | **Intro-cutscene broadcast:** host walks up to Tonya; the intro cutscene starts BEFORE the mission flag goes true. The non-host still receives the broadcast (name unknown → notify-only) and the host's screen is not double-played. | Fix 5: broadcast gate |
 | D-15 | **Server log file:** after a session, `RageCoop.Server.log` exists next to the server exe with the session's lines; the console still prints them too. The client log (`Scripts\RageCoop\Data\RageCoop.Client.log`) is unchanged (file only). | Fix 2: server log file |
 
+### v4.2 checks (Dec 3 test 2 crash + parked-car despawn — run these before D-9)
+
+| # | Test | Covers |
+|---|------|--------|
+| D-16 | **Non-host triggers first, host joins:** non-host walks up to Tonya and lets the intro cutscene play; host then starts tonya1. The rig must NOT crash — the mission must continue into the driving phase on both machines (the adopt path: "already running locally — joining that instance", no second `REQUEST_SCRIPT` / `START_NEW_SCRIPT`). The rig's screen must not stay black through the cutscene (no fade-out on the adopt path) and the join teleport must not yank the rig's player (skipped — already in the mission). | Fix 1 + 3: adopt-before-request, skip teleport |
+| D-17 | **Adopt path — no REQUEST_SCRIPT on a running script:** same setup as D-16, but watch the rig's client log. It must contain "already running locally — joining that instance" and must NOT contain "requesting local instance" for `tonya1` after the join. If the thread-count native reads 0 during the cutscene, the `_rogueScript` record and the mission flag must still trigger the adopt. | Fix 1: adopt-before-request |
+| D-18 | **Parked car survives spawn:** the rig's car must still be at its street slot a few seconds after the rig spawns in (BEFORE any mission) — check both cars, host's too. If it vanishes at spawn, watch the log: it should come back within ~5 s ("parked car was despawned — respawned at the street slot", fast first re-check) and then stay put; if it keeps vanishing and respawning in a loop, the mission-entity flag is not holding — report it. Also check the rig's `RageCoop.Client.Settings.xml` for `DisableTraffic` (if true, that is a second suspect — the traffic-off sweep — and should be turned off). The car must still be at its slot after the tonya1 intro as well. If it is present before the mission starts but gone *after* it starts, that is mission-area cleanup, not ambient despawn — report it (the re-check deliberately does not respawn mid-mission). | Fix 4: parked-car flag + protected registry + fast re-check |
+
 ## 6. Files
 
 - `Shared/StorySyncEvents.cs` — v4 section added; stale v3 NOTE
@@ -398,3 +406,128 @@ declaring only the used API surface) → **0 errors, 34 warnings**
 (33 pre-existing CS0618 obsolete-API calls + 1 stub-only CS0067;
 the v4.1 edits added no new warnings). No in-game behaviour verified
 — D-11–D-15 are the Windows gate for this batch.
+
+## 9. v4.2 fix batch (Dec 3, 2026 — staged as fork-push20, NOT pushed)
+
+Four fixes from the Dec 3 tonya1 test 2 crash (rig crashed at
+20:14:19, the exact tick the intro cutscene ended; last rig log line
+is the join teleport) and the parked-car despawn (rig's car vanished
+from the street slot after parking, test 1 and test 2). No wire,
+profile, or mission-logic changes.
+
+1. **Adopt before request** (`Client/ParallelMissionClient.cs`):
+   the join's `RequestLocalInstance` called `REQUEST_SCRIPT('tonya1')`
+   on the already-running mission script — the 'already running'
+   guard lived in `DriveLocalInstance`, which runs AFTER
+   `RequestLocalInstance` in Tick, so the dangerous call happened
+   before the check. Now the already-running check runs FIRST, in
+   four places: `EnterParallelMode` (non-host, before the
+   switch/teleport chain), `DriveTeleportRetry` (before moving the
+   player), Tick's `_startPending` block (before
+   `RequestLocalInstance`), and at the top of `RequestLocalInstance`
+   itself (belt-and-braces, before `REQUEST_SCRIPT`). When it fires,
+   `AdoptLocalInstance` adopts the running instance (`_localState =
+   Running`, `_localThreadId = 0`, `_startPending = false`) and
+   `REQUEST_SCRIPT` / `START_NEW_SCRIPT` are never called for it.
+   The check is `IsProfileScriptRunningLocally`, three signals in
+   order: (a) the v4.1 rogue guard's `_rogueScript` naming this
+   script (in-memory, immune to the cutscene unreliability —
+   `EnterParallelMode` deliberately does NOT clear it; the adopt
+   consumes it); (b) the thread-count native; (c) the mission flag
+   (`Game.IsMissionActive` while joining this profile — cannot
+   distinguish a non-profile mission, so it does not fire when the
+   rogue guard knows a DIFFERENT profile is running). Never true
+   while `_restarting` (checkpoint restarts terminate first and
+   `DriveLocalInstance`'s guard owns that case). The
+   `DriveLocalInstance` guard stays as a second line of defence.
+2. **Settle delay after the cutscene**
+   (`Client/ParallelMissionClient.cs`): the join teleport waited out
+   the cutscene and then landed on the exact tick it ended, while
+   the mission script was doing post-cutscene setup. Now a teleport
+   that waited out a cutscene waits a further 1500 ms
+   (`PostCutsceneSettleMs`) after `Game.IsCutsceneActive` goes
+   false before moving the player. A teleport that never waited on
+   a cutscene lands at once. The fade-in block is unchanged (it
+   already retries after the cutscene ends).
+3. **Skip the teleport when already in the mission**
+   (`Client/ParallelMissionClient.cs`, `Client/MissionParty.cs`):
+   when the local instance is already running (the adopt case), the
+   player is already at the mission — the join teleport is skipped
+   (`_teleportDone = true`, no move) and the protagonist switch is
+   skipped too (the player is already the mission's protagonist).
+   The party banner still shows, via new
+   `MissionParty.JoinPartyNoFade` (no fade-out — fading out would
+   only black the screen over the mission's own cutscene);
+   `JoinParty` is now a thin wrapper over a shared core.
+4. **Parked car: mission-entity flag + protected registry +
+   fast re-check / respawn** (`Client/SpawnParking.cs`,
+   `Client/MissionGateV3.cs` (both copies),
+   `RageCoop.Client/Sync/EntityPool.cs`,
+   `RageCoop.Client/WorldThread.cs`): Cole corrected the timing
+   (Dec 3 ~20:30 CST) — the car vanishes when the rig FIRST SPAWNS
+   in, BEFORE anything is done, not at Tonya's and not when the
+   mission starts. Cause investigation (code reads only, no game
+   run): SpawnParking only moves the car (never deletes it); the
+   personal vehicle is created engine-side at spawn (main.c has
+   only 10 `CREATE_VEHICLE` calls, all mission-specific) and no
+   script flags it a mission entity at spawn — main.c:98218 only
+   marks the vehicle the player is IN, on a cleanup path.
+   EntityPool's gate-delete needs a stable local mission flag
+   (500 ms EdgeGuard — false at spawn) and its soft-limit delete
+   only fires on the first pickup tick, before the parking move
+   the logs prove happened, so neither fits the move-then-vanish
+   timing; WorldThread's traffic-off delete runs at connect
+   (before the move) and only when `DisableTraffic` is true
+   (default false). Net: the despawn is the game's own ambient
+   cleanup of an unflagged, unoccupied car within seconds of
+   spawn. The fix stops it at the source AND keeps a safety net:
+   (a) right after parking (and on every respawn) the car is
+   marked a mission entity (`SET_ENTITY_AS_MISSION_ENTITY`,
+   (handle, true, true)) so the game will not ambient-despawn
+   it; (b) its handle is registered as protected in
+   `MissionGateV3` (`ProtectVehicle` / `UnprotectVehicle` /
+   `IsProtectedVehicle`) — `TryShadowAtPickup` and the sweep
+   refuse protected handles, EntityPool's gate-delete, soft-limit
+   and already-synced-cleanup paths skip them, and WorldThread's
+   traffic-off vehicle sweep skips them — so the flag does NOT
+   make the gate shadow the player's own car (the conflict that
+   blocked the flag before; `IsExcluded` still does not cover an
+   unoccupied parked car, the registry is what closes it).
+   Handles are per-session: unregistered on respawn (old handle)
+   and on disconnect. (c) The re-check + respawn stays as the
+   safety net: after a successful parking pass, the car's model,
+   street-slot position, heading, colour indices
+   (`GET_VEHICLE_COLOURS`) and plate
+   (`GET_VEHICLE_NUMBER_PLATE_TEXT`) are recorded per
+   protagonist; the FIRST re-check runs ~5 s after parking
+   (`FirstRecheckDelayMs`) — the despawn happens within seconds,
+   so the car should come back almost at once — then ~30 s
+   periodic (host and non-host alike). A respawn logs "parked
+   car was despawned — respawned at the street slot". Never
+   respawns mid-mission (the mission may be using the car as a
+   mission vehicle), while the player is in a vehicle, or during
+   a cutscene. Colours and plate go through natives — SHVDN3.188
+   has no `Vehicle.PrimaryColor` / `NumberPlate` properties
+   (verified by reflection). Custom RGB is NOT restored (no
+   `IS_VEHICLE_*_COLOUR_CUSTOM` in the .188 Hash enum to tell
+   whether the paint is custom) — a custom-painted personal car
+   respawns with its standard colour indices (cosmetic only).
+   The EntityPool / WorldThread / MissionGateV3 (RageCoop.Client
+   copy) edits are REVIEW-VERIFIED ONLY, NOT compiled — the
+   first full Windows build of `RageCoop.Client.dll` is their
+   gate (see `EntityPool-v4-PATCH-NOTE.md` §6).
+
+Build status (this pass, verified): server
+`~/.dotnet/dotnet build Server/StorySync.Server.csproj -c Release`
+→ **0 errors, 1 warning** (pre-existing MSB3277 SharpZipLib).
+Client compile-check (scratch net48 project, LangVersion 7.3, real
+SHVDN3.188 + real `RageCoop.Core.dll` built from source, stub
+`RageCoop.Client.dll` declaring only the used API surface, incl.
+the new `MissionGateV3.ProtectVehicle` / `UnprotectVehicle` /
+`IsProtectedVehicle` — scratch kept at `/tmp/storysync-check42/`)
+→ **0 errors, 34 warnings** (33 pre-existing CS0618 obsolete-API
+calls + 1 stub-only CS0067; the v4.2 edits added no new warnings).
+The EntityPool / WorldThread / MissionGateV3 (RageCoop.Client copy)
+edits are review-verified only, NOT compiled — see fix 4 above.
+No in-game behaviour verified — D-16–D-18 are the Windows gate
+for this batch.

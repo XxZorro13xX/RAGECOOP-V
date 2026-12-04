@@ -137,6 +137,14 @@ namespace StorySync.Client
         // (before the v4.1 fade fix) left the screen black.
         private const int TeleportRetryTimeoutMs = 120000;
 
+        // How long after the intro cutscene ends to wait before the
+        // join teleport lands (Game.GameTime ms). v4.2: the Dec 3
+        // test 2 crash landed the teleport on the exact tick the
+        // cutscene ended, while the mission script was doing
+        // post-cutscene setup. A teleport that never waited out a
+        // cutscene is unaffected (lands at once).
+        private const int PostCutsceneSettleMs = 1500;
+
         // How long after leaving parallel mode the non-host local-start
         // guard stays off (Game.GameTime ms). The just-terminated local
         // instance needs a tick to die; without the cooldown the guard
@@ -311,6 +319,12 @@ namespace StorySync.Client
         private bool _teleportPending;
         private bool _teleportDone;
         private int _teleportStartedGameTime;
+        // v4.2 — post-cutscene settle: true once this teleport has
+        // waited out a cutscene; _cutsceneEndedGameTime is the game
+        // time the cutscene ended (0 = not waiting). Both are reset
+        // in BeginTeleport.
+        private bool _teleportWaitedForCutscene;
+        private int _cutsceneEndedGameTime;
 
         // Protagonist switch (CutsceneSync discipline).
         private ProtagonistSnapshot _snapshot;
@@ -732,8 +746,22 @@ namespace StorySync.Client
                 }
                 if (_startPending && !_switchPending && _teleportDone)
                 {
-                    _startPending = false;
-                    RequestLocalInstance(_localScript);
+                    // v4.2 — adopt before requesting: the profile's
+                    // script may have started locally after the join
+                    // began (the player triggered it, or the
+                    // thread-count read lagged). Never call
+                    // REQUEST_SCRIPT on a running mission script —
+                    // that is the prime suspect for the Dec 3 test 2
+                    // crash.
+                    if (IsProfileScriptRunningLocally(_localScript))
+                    {
+                        AdoptLocalInstance(_localScript);
+                    }
+                    else
+                    {
+                        _startPending = false;
+                        RequestLocalInstance(_localScript);
+                    }
                 }
                 if (_localState != LocalInstanceState.Idle)
                 {
@@ -1416,6 +1444,40 @@ namespace StorySync.Client
             // arrives) and BackupOnJoin refuses mid-mission, so the
             // join-time call protected nothing. The host's save is
             // canonical and never backed up.
+            // v4.2 — adopt before anything else: if this profile's
+            // script is already running locally (the player triggered
+            // it before the relay arrived — Dec 3 test 2), adopt that
+            // instance and skip the whole join chain: no protagonist
+            // switch, no teleport, no fade-out. The player is already
+            // the mission's protagonist, at the mission, in the
+            // mission. The rogue guard's _rogueScript is the reliable
+            // signal here — it is deliberately NOT cleared above, and
+            // AdoptLocalInstance consumes it.
+            if (IsProfileScriptRunningLocally(_missionScript))
+            {
+                AdoptLocalInstance(_missionScript);
+                _teleportDone = true;
+                _teleportPending = false;
+                _switchPending = false;
+                _fadeInDone = true; // no fade-out was issued, nothing to fade in
+                _lastRelationshipFixGameTime = 0;
+                Log("ParallelMission: already in '" + _displayName
+                    + "' — join teleport skipped (player is already in the mission).");
+                // Still show the party banner (no fade-out) so the
+                // player sees the parallel session.
+                try
+                {
+                    if (_party != null)
+                    {
+                        _party.JoinPartyNoFade(_hostName, _hostId, _displayName);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    LogOnce("party-join-adopt", "ParallelMission: party JoinPartyNoFade failed: " + ex.Message);
+                }
+                return;
+            }
             // Mission party: banner + fade out; FadeIn lands with the
             // teleport (Tick) — or at once if the teleport is abandoned.
             _fadeInDone = false;
@@ -2104,6 +2166,9 @@ namespace StorySync.Client
             _teleportPending = true;
             _teleportDone = false;
             _teleportStartedGameTime = Game.GameTime;
+            // v4.2 — fresh teleport, fresh settle state.
+            _teleportWaitedForCutscene = false;
+            _cutsceneEndedGameTime = 0;
             DriveTeleportRetry();
         }
 
@@ -2127,6 +2192,12 @@ namespace StorySync.Client
             }
             if (cutsceneActive)
             {
+                // v4.2 — this teleport is waiting out a cutscene; the
+                // settle clock (below) starts when it ends. Reset the
+                // end time here so a second cutscene gets a fresh
+                // settle instead of reusing the first one's.
+                _teleportWaitedForCutscene = true;
+                _cutsceneEndedGameTime = 0;
                 if (ElapsedMs(Game.GameTime, _teleportStartedGameTime) >= TeleportRetryTimeoutMs)
                 {
                     _teleportPending = false;
@@ -2150,6 +2221,42 @@ namespace StorySync.Client
                     }
                 }
                 return;
+            }
+
+            // v4.2 — adopt before moving: if the profile's script is
+            // already running locally (it started after the join
+            // began, or the EnterParallelMode check missed it), adopt
+            // it and skip the teleport — the player is already at
+            // the mission; yanking them mid-mission is what the
+            // Dec 3 test 2 crash followed.
+            if (IsProfileScriptRunningLocally(_localScript))
+            {
+                _teleportPending = false;
+                _teleportDone = true;
+                AdoptLocalInstance(_localScript);
+                Log("ParallelMission: already in '" + _displayName
+                    + "' — join teleport skipped (player is already in the mission).");
+                return;
+            }
+
+            // v4.2 — settle: if this teleport waited out a cutscene,
+            // do not land on the exact tick the cutscene ends — the
+            // mission script is doing post-cutscene setup then (Dec 3
+            // test 2 crashed on that tick). Wait a short settle after
+            // the cutscene ends before moving the player. A teleport
+            // that never waited on a cutscene lands at once.
+            if (_teleportWaitedForCutscene)
+            {
+                if (_cutsceneEndedGameTime == 0)
+                {
+                    _cutsceneEndedGameTime = Game.GameTime;
+                    return;
+                }
+                if (ElapsedMs(Game.GameTime, _cutsceneEndedGameTime) < PostCutsceneSettleMs)
+                {
+                    return;
+                }
+                _teleportWaitedForCutscene = false;
             }
 
             Ped character = null;
@@ -2271,6 +2378,97 @@ namespace StorySync.Client
         // ------------------------------------------------------------------
 
         /// <summary>
+        /// v4.2 — is this profile's script already running locally?
+        /// Three signals, in order. The thread-count native alone is
+        /// NOT trusted: during the tonya1 intro cutscene it read 0
+        /// for 16 s while the script was running (Dec 3 test 2 — the
+        /// rogue guard took 20:13:27 -&gt; 20:13:43 to detect tonya1).
+        ///   (a) the v4.1 rogue guard's _rogueScript names this
+        ///       script — an in-memory record, immune to the cutscene
+        ///       unreliability;
+        ///   (b) the thread-count native
+        ///       (GET_NUMBER_OF_THREADS_RUNNING_THE_SCRIPT_WITH_THIS_HASH);
+        ///   (c) the mission flag: Game.IsMissionActive while joining
+        ///       this profile — the flag is active and the profile
+        ///       matches. (c) cannot distinguish a NON-profile mission:
+        ///       it is only used in the join path, where the host's
+        ///       relay names this profile. If the rogue guard knows a
+        ///       DIFFERENT profile is running, (c) does not fire (that
+        ///       other mission explains the flag).
+        /// Never true while _restarting: a checkpoint restart
+        /// terminates the old thread first, and DriveLocalInstance's
+        /// guard owns that case (it polls the thread count until the
+        /// old thread dies). Never throws.
+        /// </summary>
+        private bool IsProfileScriptRunningLocally(string scriptName)
+        {
+            if (string.IsNullOrEmpty(scriptName))
+            {
+                return false;
+            }
+            if (_restarting)
+            {
+                return false;
+            }
+            if (string.Equals(_rogueScript, scriptName, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            if (IsScriptRunning(scriptName))
+            {
+                return true;
+            }
+            if (!string.IsNullOrEmpty(_rogueScript))
+            {
+                // A different profile is running — it explains the flag.
+                return false;
+            }
+            try
+            {
+                return Game.IsMissionActive;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// v4.2 — adopt a local instance that is already running
+        /// instead of starting a second one. Sets _localState Running
+        /// with no thread id (no liveness check, same as
+        /// DriveLocalInstance's existing adopt), consumes the rogue
+        /// record (the rogue start IS now our instance), and clears
+        /// _startPending so no REQUEST_SCRIPT follows. Never throws.
+        /// </summary>
+        private bool AdoptLocalInstance(string scriptName)
+        {
+            try
+            {
+                _localScript = scriptName;
+                _localThreadId = 0;
+                _localState = LocalInstanceState.Running;
+                _restarting = false;
+                // Consume the rogue record only when it names this
+                // script — a different rogue running concurrently
+                // keeps its record (the guard is off while joined,
+                // so it is only a record, never a terminate).
+                if (string.Equals(_rogueScript, scriptName, StringComparison.OrdinalIgnoreCase))
+                {
+                    _rogueScript = "";
+                }
+                _startPending = false;
+                Log("ParallelMission: '" + scriptName + "' is already running locally — joining that instance instead of starting a second.");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                LogOnce("adopt", "ParallelMission: AdoptLocalInstance failed: " + ex.Message);
+                return false;
+            }
+        }
+
+        /// <summary>
         /// Starts a LOCAL instance of the mission script. Request-first
         /// flow: DOES_SCRIPT_EXIST -> REQUEST_SCRIPT -> poll
         /// HAS_SCRIPT_LOADED -> guard (threads running == 0) ->
@@ -2288,6 +2486,15 @@ namespace StorySync.Client
             {
                 Log("ParallelMission: a local instance is already starting/running — not starting " + missionScript + ".");
                 return false;
+            }
+            // v4.2 — adopt before requesting (belt-and-braces; Tick
+            // checks first, but this is the last gate before
+            // REQUEST_SCRIPT): if the script is already running
+            // locally, adopt it instead of calling REQUEST_SCRIPT on
+            // a running mission script.
+            if (IsProfileScriptRunningLocally(missionScript))
+            {
+                return AdoptLocalInstance(missionScript);
             }
             MissionProfile profile = MissionProfiles.ByScript(missionScript);
             if (profile == null)

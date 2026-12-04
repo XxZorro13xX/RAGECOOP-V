@@ -134,3 +134,45 @@ gated and still are not).
   chase shows TWO Lamar cars ~5 m apart following the same
   recording. That is the v4 letter (offset models pass through);
   test F13 decides whether it needs a choice-aware shadow rule.
+
+---
+
+## 6. v4.2 addendum — protected parked personal car (2026-12-03)
+
+The parked personal car is now marked a mission entity by
+SpawnParking (so the game will not ambient-despawn it within seconds
+of spawn — Dec 3 test 2, rig's car vanished from the street slot).
+A mission-flagged car would normally be gate-deleted / shadowed /
+soft-limit-deleted, so three guard sites in this file now skip
+handles registered as protected in `MissionGateV3`
+(`ProtectVehicle` / `IsProtectedVehicle`, registered by SpawnParking
+after the parking pass and on respawn, unregistered on disconnect):
+
+1. **Vehicle pickup, gate-delete branch** (the
+   `!IsMissionHostByEitherGate && IsMissionEntity(...)` block): after
+   the SharedMissionActive shadow branch, a protected handle
+   `continue`s — never deleted by the gate, never synced either.
+   (During a rogue local mission this is the only case
+   `IsDeleteAllowed` is true, so without this the gate would delete
+   the player's own parked car while the rogue guard terminates the
+   mission.)
+2. **Vehicle pickup, soft-limit branch** (`WorldVehicleSoftLimit`,
+   RandomAmbient / RandomParked): a protected handle is exempt from
+   the count-based delete.
+3. **Already-synced cleanup** (the `SharedMissionActive ||
+   LocalMissionActive` block): a protected handle is exempt from the
+   condition, so a car that was picked up before it was flagged
+   (between connect and the parking pass) keeps syncing instead of
+   being removed when a local mission goes active.
+
+`MissionGateV3.TryShadowAtPickup` and the sweep refuse protected
+handles too (see `MissionGateV3.cs`), and `WorldThread.ChangeTraffic`
+skips them in its traffic-off vehicle sweep. All four guards are
+condition additions only, using the new `MissionGateV3`
+registry methods; nothing else in this file was touched.
+
+**REVIEW-VERIFIED ONLY — NOT COMPILED** (same as the v4 patch
+above): `RageCoop.Client.dll` cannot be built on this Linux VM.
+The first Windows build of `RageCoop.Client.dll` must confirm these
+three sites compile. Do NOT claim they compile until that build
+passes.

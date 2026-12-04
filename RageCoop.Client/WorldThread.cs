@@ -129,6 +129,15 @@ namespace RageCoop.Client
 
                 foreach (Vehicle veh in World.GetAllVehicles())
                 {
+                    // v4.2: never delete the player's own parked personal
+                    // car (registered as protected by SpawnParking), even
+                    // when traffic is disabled. The LastVehicle /
+                    // CurrentVehicle exemption above does not cover an
+                    // unoccupied parked car.
+                    if (MissionGateV3.IsProtectedVehicle(veh.Handle))
+                    {
+                        continue;
+                    }
                     SyncedVehicle v = veh.GetSyncEntity();
                     if (v.MainVehicle == Game.Player.LastVehicle || v.MainVehicle == Game.Player.Character.CurrentVehicle)
                     {

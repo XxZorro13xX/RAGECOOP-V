@@ -12,13 +12,7 @@ Your local clone is behind `main`. Before building anything locally:
 git pull
 ```
 
-Fork head is `680c7e7` (Dec 3, 2026) — StorySync v4 (parallel
-instances) + the one-click installer pinned to SHVDN .188 (the .206
-loader crashes on the test rig) + the core-DLL copy fix. See
-`StorySync/PARALLEL-MODE.md` for the wire, the profiles, and the
-D-1–D-15 Windows test list.
-
-**StorySync v4.1 (staged as fork-push19, not yet pushed):** five fixes
+Fork head is `7ff6a5b4` (Dec 3, 2026) — StorySync v4.1: five fixes
 from the Dec 3 tonya1 playtest — (1) a non-host local-start guard so
 a mission can only start via the host's relay, never by walking up
 to a trigger alone; (2) the server now writes `RageCoop.Server.log`
@@ -27,12 +21,41 @@ intro cutscene (~76 s wall) and fades the screen back in at once if
 abandoned — no more black screen; (4) the SaveGuard backup runs on
 connect, before any mission trigger can fire; (5) intro cutscenes
 now report and broadcast even though they start before the mission
-flag goes true. Windows gate for this batch: D-11–D-15 in
-`StorySync/PARALLEL-MODE.md` §5 — run D-11 (walk up to Tonya alone
-as non-host: mission must NOT start locally, host relay starts it
-cleanly), D-12 (backup folder appears on connect), D-13 (no black
-screen on join during the intro cutscene), D-14 (intro broadcast),
-D-15 (server log file exists) before D-9.
+flag goes true. See `StorySync/PARALLEL-MODE.md` for the wire, the
+profiles, and the D-1–D-15 Windows test list. Windows gate for v4.1:
+D-11–D-15 in `StorySync/PARALLEL-MODE.md` §5 — run D-11 (walk up to
+Tonya alone as non-host: mission must NOT start locally, host relay
+starts it cleanly), D-12 (backup folder appears on connect), D-13
+(no black screen on join during the intro cutscene), D-14 (intro
+broadcast), D-15 (server log file exists) before D-9.
+
+**StorySync v4.2 (staged as fork-push20, not yet pushed):** four fixes
+from the Dec 3 tonya1 test 2 — the rig crashed at 20:14:19, the exact
+tick the intro cutscene ended (last rig log line is the join
+teleport), and its car vanished from the street slot at spawn. (1)
+Adopt-before-request: if the profile's script is already running
+locally when the host relay arrives, adopt that instance instead of
+calling `REQUEST_SCRIPT` on it (three signals: the rogue guard's
+record, the thread-count native, the mission flag). (2) The join
+teleport waits 1.5 s after a cutscene ends before landing, so the
+mission script finishes its post-cutscene setup first. (3) When the
+local instance is already running, the join teleport is skipped
+entirely (the player is already in the mission). (4) Parked car: the
+car is marked a mission entity right after parking (stops the game's
+ambient despawn at spawn) and its handle is registered as protected
+in `MissionGateV3`, so the gate / EntityPool / WorldThread never
+shadow or delete the player's own car; plus a fast first re-check
+(~5 s after parking, then ~30 s) that respawns it at its slot if it
+is gone. Windows gate for this batch: D-16–D-18 in
+`StorySync/PARALLEL-MODE.md` §5, run before D-9 — D-16 (non-host
+triggers first, host joins: rig must NOT crash, mission must
+continue, no black screen, teleport skipped), D-17 (adopt path: the
+rig's log must contain "already running locally — joining that
+instance" and must NOT contain "requesting local instance" for
+tonya1 after the join), D-18 (parked car still at its street slot a
+few seconds after the rig spawns in, before any mission, and again
+after the tonya1 intro; also check `DisableTraffic` in the rig's
+`RageCoop.Client.Settings.xml`).
 
 ## 1. Prerequisites (verified)
 

@@ -31,6 +31,19 @@
 //     moving a car mid-mission.
 //   - One parking pass per protagonist per session. The pass is
 //     consumed when it runs, whatever the outcome.
+//   - v4.2: after a successful pass, the parked car is re-checked
+//     (first re-check ~5 s after parking, then about every 30 s)
+//     and respawned at its street slot if the game despawned it
+//     (model + slot + heading + colours + plate are recorded).
+//     The re-check never runs mid-mission, in a vehicle, or during
+//     a cutscene. The car IS marked as a mission entity right after
+//     parking (and on respawn) so the game will not ambient-despawn
+//     it — and its handle is registered as protected in
+//     MissionGateV3, which is what keeps the gate / EntityPool /
+//     WorldThread from shadowing or deleting the player's own car
+//     (see the evaluation note above the re-check section). The
+//     first re-check is fast because the despawn happens within
+//     seconds of spawn, before any mission starts.
 //   - A vehicle is only moved if the computed slot is within
 //     MaxSlotDistanceM of the player — cars are never teleported
 //     across the map.
@@ -41,6 +54,7 @@
 using GTA;
 using GTA.Math;
 using GTA.Native;
+using RageCoop.Client;
 using RageCoop.Client.Scripting;
 using System;
 using System.Collections.Generic;
@@ -78,6 +92,19 @@ namespace StorySync.Client
         // Game.GameTime milliseconds.
         private const int SettleMs = 3000;
 
+        // How often to re-check a parked car (Game.GameTime ms).
+        // v4.2: the game despawns an unoccupied parked car (Dec 3
+        // test 2 — the rig's car vanished from the street slot after
+        // parking), so a parked car is re-checked on this cadence
+        // and respawned at its slot if it is gone. Cheap: one
+        // Exists() + a few native reads per parked car per interval.
+        // The FIRST re-check runs only a few seconds after the
+        // parking pass (FirstRecheckDelayMs), because the despawn
+        // happens within the first seconds of spawning in — the car
+        // should come back almost at once, not 30 s later.
+        private const int ParkedRecheckIntervalMs = 30000;
+        private const int FirstRecheckDelayMs = 5000;
+
         // Parameters for the vehicle-node natives (see
         // TryGetStreetFromNode): nodeType 1 = any dry path
         // (0 = main roads only, 3 = water), zMeasureMult 3.0 and
@@ -97,6 +124,28 @@ namespace StorySync.Client
         // session. Reset on disconnect, so a reconnect re-parks
         // (reconnect re-spawns at the house).
         private readonly HashSet<PedHash> _parkedProtagonists = new HashSet<PedHash>();
+
+        // Parked-car record (v4.2): what was parked, so the re-check
+        // can tell whether the game despawned it and put the same
+        // car back. One record per protagonist (the pass is per
+        // protagonist). The Vehicle handle may go stale — the
+        // re-check treats Exists() == false as "despawned".
+        private struct ParkedCarRecord
+        {
+            public Vehicle Vehicle;
+            public int ModelHash;
+            public Vector3 SlotPosition;
+            public float Heading;
+            public int PrimaryColour;   // GET_VEHICLE_COLOURS index, -1 = unknown
+            public int SecondaryColour; // GET_VEHICLE_COLOURS index, -1 = unknown
+            public string NumberPlate;  // null/empty = unknown, do not set
+            public int LastRecheckGameTime; // 0 = never re-checked
+            public int ParkedGameTime;      // when the car was parked
+            public bool FirstRecheckDone;   // the fast first re-check ran
+        }
+
+        private readonly Dictionary<PedHash, ParkedCarRecord> _parkedCars =
+            new Dictionary<PedHash, ParkedCarRecord>();
 
         // Protagonist waiting out the settle delay / a mission.
         private PedHash? _pendingProtagonist;
@@ -154,7 +203,15 @@ namespace StorySync.Client
                     // Not connected: forget everything, so a
                     // reconnect starts clean (mirrors
                     // MissionSyncClient's disconnect reset).
+                    // Unregister the protected handles first: handles
+                    // are per-session and a stale entry could protect
+                    // an unrelated vehicle in a later session.
+                    foreach (ParkedCarRecord record in _parkedCars.Values)
+                    {
+                        try { MissionGateV3.UnprotectVehicle(record.Vehicle != null ? record.Vehicle.Handle : 0); } catch (Exception) { }
+                    }
                     _parkedProtagonists.Clear();
+                    _parkedCars.Clear();
                     _pendingProtagonist = null;
                     _pendingMissionLogged = false;
                     return;
@@ -228,7 +285,14 @@ namespace StorySync.Client
 
                 if (_parkedProtagonists.Contains(protagonist))
                 {
-                    return; // this protagonist already had its one pass
+                    // This protagonist already had its one pass — but
+                    // the parked car may have despawned since (Dec 3
+                    // test 2). Re-check it on the re-check cadence
+                    // and respawn it at its slot if it is gone.
+                    // Host and non-host alike: it is each player's
+                    // own car.
+                    RecheckParkedCar(protagonist, character);
+                    return;
                 }
 
                 int now;
@@ -472,6 +536,402 @@ namespace StorySync.Client
 
             Log("SpawnParking: parked " + protagonist + "'s car (slot " + _slot + ") from "
                 + vehiclePos + " to street slot " + slotPos + " heading " + roadHeading.ToString("0") + ".");
+
+            // v4.2 — record what was parked, so the re-check can
+            // respawn it if the game despawns it (Dec 3 test 2: the
+            // rig's car vanished from the street slot after parking).
+            // Model + slot + heading are the must-haves; colours and
+            // plate are best-effort (a failed read leaves a sentinel
+            // and the respawn skips that property).
+            ParkedCarRecord record = new ParkedCarRecord();
+            record.Vehicle = vehicle;
+            record.SlotPosition = slotPos;
+            record.Heading = roadHeading;
+            record.PrimaryColour = -1;
+            record.SecondaryColour = -1;
+            record.NumberPlate = null;
+            record.FirstRecheckDone = false;
+            try
+            {
+                record.LastRecheckGameTime = Game.GameTime;
+                record.ParkedGameTime = Game.GameTime;
+            }
+            catch (Exception)
+            {
+                record.LastRecheckGameTime = 0;
+                record.ParkedGameTime = 0;
+            }
+            try
+            {
+                record.ModelHash = vehicle.Model.Hash;
+            }
+            catch (Exception ex)
+            {
+                LogOnce("record-model", "SpawnParking: could not read parked-car model: " + ex.Message);
+                return;
+            }
+            int primaryColour;
+            int secondaryColour;
+            if (TryReadVehicleColours(vehicle, out primaryColour, out secondaryColour))
+            {
+                record.PrimaryColour = primaryColour;
+                record.SecondaryColour = secondaryColour;
+            }
+            string plate;
+            if (TryReadNumberPlate(vehicle, out plate))
+            {
+                record.NumberPlate = plate;
+            }
+            _parkedCars[protagonist] = record;
+
+            // v4.2 — stop the despawn at the source (and keep the
+            // re-check below as the safety net): mark the parked car
+            // a mission entity so the game will not ambient-despawn
+            // it, and register its handle as protected so the gate
+            // and the pool never shadow or delete the player's own
+            // car. See the mission-entity note above RecheckParkedCar.
+            ProtectParkedCar(vehicle);
+        }
+
+        // ------------------------------------------------------------------
+        // Parked-car re-check + respawn (v4.2)
+        //
+        // Mission-entity evaluation (Dec 3, 2026 - ADOPTED in v4.2,
+        // with a guard). Cause investigation (code reads only, no
+        // game run): SpawnParking only moves the car (never deletes
+        // it); the game's own spawn logic creates the personal
+        // vehicle engine-side (main.c has only 10 CREATE_VEHICLE
+        // calls, all mission-specific) and no script flags it a
+        // mission entity at spawn - main.c:98218 only marks the
+        // vehicle the player is IN, on a cleanup path. EntityPool's
+        // gate-delete needs a stable local mission flag (500 ms
+        // EdgeGuard) - false at spawn - and its soft-limit delete
+        // only fires on the first pickup tick, before the parking
+        // move the logs prove happened, so neither fits the
+        // move-then-vanish timing; WorldThread's traffic-off delete
+        // runs at connect (before the move) and only when
+        // DisableTraffic is true (default false). Net: the despawn
+        // is the game's own ambient cleanup of an unflagged,
+        // unoccupied car within seconds of spawn - the respawn alone
+        // would keep bringing it back in a loop. So the parked car
+        // IS marked a mission entity (ProtectParkedCar), which stops
+        // the game's cleanup and makes EntityPool's pickup filter
+        // skip it. The conflict that blocked this before - the gate
+        // would shadow the player's own car whenever the two same-
+        // model Buffalos are within 5 m during a shared mission, and
+        // IsExcluded() does not cover an unoccupied parked car - is
+        // closed by the protected-handle registry: MissionGateV3
+        // .ProtectVehicle() registers the handle, TryShadowAtPickup
+        // and the sweep refuse protected handles, EntityPool's
+        // gate-delete and soft-limit paths skip them, and
+        // WorldThread's traffic-off sweep skips them too. If the
+        // game ever clears the flag, the registry + the respawn
+        // still cover it.
+        // ------------------------------------------------------------------
+
+        /// <summary>
+        /// Periodic re-check for a parked car (first re-check a few
+        /// seconds after parking, then about every 30 s, per
+        /// protagonist). If the parked vehicle no longer exists, respawn
+        /// a vehicle of the same model at the recorded street slot with
+        /// the saved properties. Never respawns while a mission is
+        /// active (the mission may be using the car as a mission
+        /// vehicle - armenian1's repo cars / the player's own car -
+        /// and the parking contract is free-roam only), while the
+        /// player is in a vehicle, or during a cutscene. A respawned
+        /// car is tracked under the same record, so a second despawn
+        /// respawns it again. Never throws.
+        /// </summary>
+        private void RecheckParkedCar(PedHash protagonist, Ped character)
+        {
+            ParkedCarRecord record;
+            if (!_parkedCars.TryGetValue(protagonist, out record))
+            {
+                return; // parked, but nothing was recorded (no car found, etc.)
+            }
+            int now;
+            try
+            {
+                now = Game.GameTime;
+            }
+            catch (Exception ex)
+            {
+                LogOnce("recheck-time", "SpawnParking: Game.GameTime failed in re-check: " + ex.Message);
+                return;
+            }
+            int elapsed = ElapsedMs(now, record.LastRecheckGameTime);
+            bool firstDue = !record.FirstRecheckDone
+                && ElapsedMs(now, record.ParkedGameTime) >= FirstRecheckDelayMs;
+            if (!firstDue && record.LastRecheckGameTime != 0 && elapsed < ParkedRecheckIntervalMs)
+            {
+                return; // not due yet
+            }
+            if (firstDue)
+            {
+                record.FirstRecheckDone = true;
+            }
+            record.LastRecheckGameTime = now;
+            _parkedCars[protagonist] = record;
+
+            bool missionActive;
+            try
+            {
+                missionActive = Game.IsMissionActive;
+            }
+            catch (Exception ex)
+            {
+                LogOnce("recheck-mission", "SpawnParking: Game.IsMissionActive failed in re-check: " + ex.Message);
+                return;
+            }
+            if (missionActive)
+            {
+                return; // never touch the car mid-mission; retry after it ends
+            }
+
+            bool exists = false;
+            try
+            {
+                exists = record.Vehicle != null && record.Vehicle.Exists();
+            }
+            catch (Exception ex)
+            {
+                LogOnce("recheck-exists", "SpawnParking: parked-car Exists check failed: " + ex.Message);
+                return;
+            }
+            if (exists)
+            {
+                return; // still there, nothing to do
+            }
+
+            // Gone. Do not respawn while the player is in a vehicle
+            // (they may be driving it — the handle can be stale) or
+            // during a cutscene (never move/spawn cars under one).
+            bool inVehicle;
+            try
+            {
+                inVehicle = character.IsInVehicle();
+            }
+            catch (Exception ex)
+            {
+                LogOnce("recheck-invehicle", "SpawnParking: IsInVehicle failed in re-check: " + ex.Message);
+                return;
+            }
+            if (inVehicle)
+            {
+                return;
+            }
+            bool cutsceneActive;
+            try
+            {
+                cutsceneActive = Game.IsCutsceneActive;
+            }
+            catch (Exception ex)
+            {
+                LogOnce("recheck-cutscene", "SpawnParking: Game.IsCutsceneActive failed in re-check: " + ex.Message);
+                return;
+            }
+            if (cutsceneActive)
+            {
+                return;
+            }
+
+            Vehicle respawned = RespawnParkedCar(record);
+            if (respawned == null)
+            {
+                return; // model did not load, or creation failed — retry next re-check
+            }
+            record.Vehicle = respawned;
+            record.LastRecheckGameTime = now;
+            _parkedCars[protagonist] = record;
+            Log("SpawnParking: parked car was despawned — respawned at the street slot (" + record.SlotPosition + ").");
+        }
+
+        /// <summary>
+        /// Create the recorded car again at its street slot with the
+        /// saved properties. Returns the new Vehicle, or null when the
+        /// model did not load or creation failed (the caller retries
+        /// at the next re-check). Never throws.
+        /// </summary>
+        private Vehicle RespawnParkedCar(ParkedCarRecord record)
+        {
+            Model model = null;
+            try
+            {
+                model = new Model(record.ModelHash);
+                if (!model.Request(1000))
+                {
+                    Log("SpawnParking: parked-car model did not load in time — will retry at the next re-check.");
+                    return null;
+                }
+            }
+            catch (Exception ex)
+            {
+                LogOnce("respawn-model", "SpawnParking: parked-car model request failed: " + ex.Message);
+                return null;
+            }
+            Vehicle vehicle = null;
+            try
+            {
+                vehicle = World.CreateVehicle(model, record.SlotPosition, record.Heading);
+            }
+            catch (Exception ex)
+            {
+                LogOnce("respawn-create", "SpawnParking: CreateVehicle failed: " + ex.Message);
+                return null;
+            }
+            finally
+            {
+                try
+                {
+                    if (model != null)
+                    {
+                        model.MarkAsNoLongerNeeded();
+                    }
+                }
+                catch (Exception)
+                {
+                    // Best effort.
+                }
+            }
+            if (vehicle == null)
+            {
+                return null;
+            }
+            try
+            {
+                if (!vehicle.Exists())
+                {
+                    return null;
+                }
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+            // Restore the saved properties (best effort, each guarded).
+            try
+            {
+                vehicle.Position = record.SlotPosition;
+            }
+            catch (Exception)
+            {
+                // Best effort; CreateVehicle already placed it.
+            }
+            try
+            {
+                vehicle.Heading = record.Heading;
+            }
+            catch (Exception)
+            {
+                // Best effort; CreateVehicle already set it.
+            }
+            try
+            {
+                vehicle.Velocity = Vector3.Zero;
+            }
+            catch (Exception)
+            {
+                // Best effort.
+            }
+            if (record.PrimaryColour >= 0 && record.SecondaryColour >= 0)
+            {
+                try
+                {
+                    Function.Call(Hash.SET_VEHICLE_COLOURS, vehicle.Handle,
+                        record.PrimaryColour, record.SecondaryColour);
+                }
+                catch (Exception ex)
+                {
+                    LogOnce("respawn-colours", "SpawnParking: SET_VEHICLE_COLOURS failed: " + ex.Message);
+                }
+            }
+            if (!string.IsNullOrEmpty(record.NumberPlate))
+            {
+                try
+                {
+                    Function.Call(Hash.SET_VEHICLE_NUMBER_PLATE_TEXT, vehicle.Handle, record.NumberPlate);
+                }
+                catch (Exception ex)
+                {
+                    LogOnce("respawn-plate", "SpawnParking: SET_VEHICLE_NUMBER_PLATE_TEXT failed: " + ex.Message);
+                }
+            }
+            // v4.2: the old handle is dead — unregister it so a stale
+            // entry cannot protect an unrelated vehicle later — and
+            // protect the new car the same way the parking pass does
+            // (mission-entity flag + protected registry).
+            try
+            {
+                if (record.Vehicle != null)
+                {
+                    MissionGateV3.UnprotectVehicle(record.Vehicle.Handle);
+                }
+            }
+            catch (Exception)
+            {
+                // Best effort.
+            }
+            ProtectParkedCar(vehicle);
+            return vehicle;
+        }
+
+        /// <summary>
+        /// GET_VEHICLE_COLOURS via two OutputArguments. SHVDN3.188 has
+        /// no Vehicle.PrimaryColor/SecondaryColor properties, so the
+        /// native is the only route. Returns false on any failure
+        /// (the caller keeps the -1 sentinel and skips colours on
+        /// respawn). Never throws.
+        /// </summary>
+        private bool TryReadVehicleColours(Vehicle vehicle, out int primaryColour, out int secondaryColour)
+        {
+            primaryColour = -1;
+            secondaryColour = -1;
+            OutputArgument outPrimary = null;
+            OutputArgument outSecondary = null;
+            try
+            {
+                outPrimary = new OutputArgument();
+                outSecondary = new OutputArgument();
+                Function.Call(Hash.GET_VEHICLE_COLOURS, vehicle.Handle, outPrimary, outSecondary);
+                primaryColour = outPrimary.GetResult<int>();
+                secondaryColour = outSecondary.GetResult<int>();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                LogOnce("read-colours", "SpawnParking: GET_VEHICLE_COLOURS failed: " + ex.Message);
+                return false;
+            }
+            finally
+            {
+                try { if (outPrimary != null) outPrimary.Dispose(); } catch (Exception) { /* ignore */ }
+                try { if (outSecondary != null) outSecondary.Dispose(); } catch (Exception) { /* ignore */ }
+            }
+        }
+
+        /// <summary>
+        /// GET_VEHICLE_NUMBER_PLATE_TEXT (SHVDN3.188 has no
+        /// Vehicle.NumberPlate property). Returns false on any failure
+        /// or an empty plate. Never throws.
+        /// </summary>
+        private bool TryReadNumberPlate(Vehicle vehicle, out string plate)
+        {
+            plate = null;
+            try
+            {
+                string text = Function.Call<string>(Hash.GET_VEHICLE_NUMBER_PLATE_TEXT, vehicle.Handle);
+                if (string.IsNullOrEmpty(text))
+                {
+                    return false;
+                }
+                plate = text;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                LogOnce("read-plate", "SpawnParking: GET_VEHICLE_NUMBER_PLATE_TEXT failed: " + ex.Message);
+                return false;
+            }
         }
 
         // ------------------------------------------------------------------
@@ -700,6 +1160,46 @@ namespace StorySync.Client
         // ------------------------------------------------------------------
         // Logging (same LogOnce shape as MissionSyncClient)
         // ------------------------------------------------------------------
+
+        /// <summary>
+        /// v4.2: stop the despawn at the source. Mark the parked car a
+        /// mission entity (SET_ENTITY_AS_MISSION_ENTITY, the same
+        /// (handle, true, true) form main.c uses) so the game's ambient
+        /// cleanup will not remove it, and register its handle as
+        /// protected so MissionGateV3 / EntityPool / WorldThread never
+        /// shadow or delete the player's own car. Best effort; never
+        /// throws. The flag does NOT change the vehicle's
+        /// PopulationType, so a car already picked up by the pool
+        /// keeps syncing normally.
+        /// </summary>
+        private void ProtectParkedCar(Vehicle vehicle)
+        {
+            try
+            {
+                Function.Call(Hash.SET_ENTITY_AS_MISSION_ENTITY, vehicle.Handle, true, true);
+                MissionGateV3.ProtectVehicle(vehicle.Handle);
+                Log("SpawnParking: parked car marked as a mission entity + protected (handle " + vehicle.Handle + ").");
+            }
+            catch (Exception ex)
+            {
+                LogOnce("protect", "SpawnParking: could not protect parked car: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// Wrap-safe Game.GameTime elapsed (same semantics as
+        /// ParallelMissionClient.ElapsedMs: a negative difference means
+        /// the ~24-day wrap, treated as "a very long time").
+        /// </summary>
+        private static int ElapsedMs(int now, int since)
+        {
+            int elapsed = now - since;
+            if (elapsed < 0)
+            {
+                return int.MaxValue;
+            }
+            return elapsed;
+        }
 
         private void Log(string message)
         {

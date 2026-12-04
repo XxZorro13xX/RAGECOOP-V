@@ -134,6 +134,23 @@ namespace StorySync.Client
         /// </summary>
         public void JoinParty(string hostName, int hostId, string missionDisplayName)
         {
+            JoinPartyCore(hostName, hostId, missionDisplayName, true);
+        }
+
+        /// <summary>
+        /// Start the party WITHOUT fading out: the banner only. Used
+        /// when the non-host adopts an already-running local instance
+        /// (v4.2) — there is no teleport to cover, so fading out would
+        /// only black the screen over the mission's own cutscene.
+        /// Script thread only. Never throws.
+        /// </summary>
+        public void JoinPartyNoFade(string hostName, int hostId, string missionDisplayName)
+        {
+            JoinPartyCore(hostName, hostId, missionDisplayName, false);
+        }
+
+        private void JoinPartyCore(string hostName, int hostId, string missionDisplayName, bool fadeOut)
+        {
             try
             {
                 _partyActive = true;
@@ -149,7 +166,10 @@ namespace StorySync.Client
                 _log("StorySync party: joined " + label + " with host " + _hostName
                     + " (" + _hostId + ").");
                 Notify("~g~StorySync:~s~ Parallel mission — " + label + " with " + _hostName + ".");
-                FadeOut();
+                if (fadeOut)
+                {
+                    FadeOut();
+                }
             }
             catch (Exception ex)
             {

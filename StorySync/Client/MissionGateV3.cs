@@ -353,6 +353,34 @@ namespace RageCoop.Client
         // match at most one local duplicate (nearest wins).
         private static readonly HashSet<int> _claimedRemotes = new HashSet<int>();
 
+        // Protected vehicles (v4.2): handles of the player's own parked
+        // personal vehicle, registered by SpawnParking after the parking
+        // pass (and on respawn). A protected handle is NEVER shadowed by
+        // this gate and NEVER deleted by EntityPool's gate / soft-limit
+        // paths — it is the player's own car, not a mission duplicate.
+        // The car is ALSO marked a mission entity by SpawnParking (so the
+        // game will not ambient-despawn it); this registry is what keeps
+        // that flag from making the gate shadow the player's own car.
+        // Handles are per-session: SpawnParking unregisters on disconnect.
+        private static readonly HashSet<int> _protectedVehicleHandles =
+            new HashSet<int>();
+
+        public static void ProtectVehicle(int handle)
+        {
+            try { _protectedVehicleHandles.Add(handle); } catch (Exception) { }
+        }
+
+        public static void UnprotectVehicle(int handle)
+        {
+            try { _protectedVehicleHandles.Remove(handle); } catch (Exception) { }
+        }
+
+        public static bool IsProtectedVehicle(int handle)
+        {
+            try { return _protectedVehicleHandles.Contains(handle); }
+            catch (Exception) { return false; }
+        }
+
         /// <summary>
         /// The match rule (design §3.2): same model hash, position within R
         /// (3 m peds / 5 m vehicles), heading within H (45° vehicles /
@@ -470,6 +498,13 @@ namespace RageCoop.Client
                 {
                     return false;
                 }
+                // v4.2: a protected vehicle (the player's own parked
+                // personal car) is NEVER shadowed, and is NOT recorded in
+                // _unmatched either, or the sweep would re-shadow it.
+                if (IsProtectedVehicle(local.Handle))
+                {
+                    return false;
+                }
                 _claimedRemotes.Clear();
                 int matchedRemoteId;
                 MatchDecision decision = TryMatch(local, remotes, out matchedRemoteId);
@@ -558,6 +593,13 @@ namespace RageCoop.Client
                         Unshadow(handle, entity);
                         continue;
                     }
+                    // v4.2: a protected vehicle that was shadowed before
+                    // it was registered is un-hidden at once.
+                    if (IsProtectedVehicle(handle))
+                    {
+                        Unshadow(handle, entity);
+                        continue;
+                    }
                     // v4: parallel mode — an offset-model vehicle that
                     // was shadowed BEFORE parallel mode activated (or
                     // before its profile was known) is un-hidden now: it
@@ -618,6 +660,13 @@ namespace RageCoop.Client
                             continue;
                         }
                         if (IsExcluded(entity))
+                        {
+                            _unmatched.Remove(handle);
+                            continue;
+                        }
+                        // v4.2: a protected vehicle in the unmatched set
+                        // is dropped from it (never shadowed).
+                        if (IsProtectedVehicle(handle))
                         {
                             _unmatched.Remove(handle);
                             continue;
