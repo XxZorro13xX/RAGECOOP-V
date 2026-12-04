@@ -13,6 +13,12 @@ namespace RageCoop.Client
     /// </summary>
     public partial class SyncedVehicle : SyncedEntity
     {
+        // v4.3 (StorySync parallel mode): true when this remote
+        // SyncedVehicle's MainVehicle was hidden by the parallel
+        // offset-model filter in Update() (its model is the other
+        // player's tow truck / repo car). Restored to visible when
+        // the filter stops applying (parallel mode ends).
+        private bool _parallelOffsetHidden;
 
         #region -- CONSTRUCTORS --
 
@@ -76,6 +82,42 @@ namespace RageCoop.Client
 
             // Check if all data avalible
             if (!IsReady || Owner == null) { return; }
+
+            // v4.3 (StorySync parallel mode): a REMOTE vehicle whose
+            // model is a parallel offset model (the other player's tow
+            // truck / repo car) is NEVER given a visible entity — each
+            // player drives their own local copy, and the remote copy
+            // would be a duplicate (Dec 3 test 3 run 1: the rig saw a
+            // SECOND tow truck at the impound — his local one, offset
+            // 5 m, plus the host's synced one). The SyncedVehicle
+            // stays in the pool (position updates still flow, so the
+            // gate's remote snapshots still see it), but no
+            // MainVehicle is created. If one was already created
+            // (e.g. before parallel mode activated), hide it instead.
+            // Symmetric both directions (also hides the rig's truck
+            // on the host, and applies to armenian1's offset cars).
+            // KNOWN LIMITATION: the attached target car is still
+            // synced (vehicle sync carries no attachment parent), so
+            // the host's towed car may still be visible on the rig
+            // behind the hidden truck.
+            if (!IsLocal && Model != null && MissionGateV3.IsParallelOffsetModel(Model.Hash))
+            {
+                if (MainVehicle != null && MainVehicle.Exists())
+                {
+                    try { MainVehicle.IsVisible = false; } catch (Exception) { }
+                }
+                _parallelOffsetHidden = true;
+                return;
+            }
+            if (_parallelOffsetHidden && MainVehicle != null && MainVehicle.Exists())
+            {
+                // No longer a remote offset model (parallel mode
+                // ended): make it visible again. The gate owns
+                // shadowing of LOCAL entities; this restore only
+                // undoes the hide above on a remote SyncedVehicle.
+                try { MainVehicle.IsVisible = true; } catch (Exception) { }
+                _parallelOffsetHidden = false;
+            }
 
             // Check existence
             if ((MainVehicle == null) || (!MainVehicle.Exists()) || (MainVehicle.Model != Model))

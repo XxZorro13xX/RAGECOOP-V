@@ -128,6 +128,7 @@ namespace StorySync.Server
                 API.RegisterCustomEventHandler(StorySyncEvents.StageUpdate, OnStageUpdate);
                 API.RegisterCustomEventHandler(StorySyncEvents.MissionFailed, OnMissionFailed);
                 API.RegisterCustomEventHandler(StorySyncEvents.CarChoice, OnCarChoice);
+                API.RegisterCustomEventHandler(StorySyncEvents.ProgressFlag, OnProgressFlag); // v4.3
 
                 API.Events.OnPlayerConnected += OnPlayerConnected;
                 API.Events.OnPlayerReady += OnPlayerReady;

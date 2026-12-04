@@ -204,6 +204,52 @@ namespace StorySync.Client
         private bool _wasSkipped;
         private Vector3 _startedPosition = Vector3.Zero;
 
+        // v4.3 — stuck-cutscene watchdog (Dec 3 test 3 run 2: the rig's
+        // tonya_mcs_1 froze at cutsceneTimeMs=0 for 119 s and the join
+        // waited on it for the full 120 s teleport timeout). When a
+        // cutscene is active but its time has not advanced for
+        // StuckCutsceneThresholdMs, the cutscene is stuck: STOP it and
+        // fade the screen back in. This is a SAFETY NET only — the
+        // seamless start (adopt via cutscene signal, broadcast race
+        // closed) is the real fix; the watchdog bounds any remaining
+        // game-level stall to ~10 s. Enabled by MissionSyncClient
+        // while on a server; off by default (a solo player may
+        // legitimately sit in a long cutscene — but even there a
+        // 10 s stall is never normal playback).
+        public const int StuckCutsceneThresholdMs = 10000;
+        public bool WatchdogEnabled { get; set; }
+        private int _watchdogLastTimeMs;
+        private int _watchdogLastAdvanceGameTime;
+        private bool _watchdogStoppedThisScene;
+
+        /// <summary>
+        /// True when a cutscene is currently active and its time has
+        /// not advanced for at least StuckCutsceneThresholdMs. The
+        /// parallel client uses this to stop waiting on a cutscene
+        /// that is not playing (DriveTeleportRetry). Never throws.
+        /// </summary>
+        public bool IsCutsceneStuck()
+        {
+            try
+            {
+                if (!_wasInCutscene)
+                {
+                    return false;
+                }
+                int now = Game.GameTime;
+                int elapsed = now - _watchdogLastAdvanceGameTime;
+                if (elapsed < 0)
+                {
+                    elapsed = 0; // Game.GameTime wrapped
+                }
+                return elapsed >= StuckCutsceneThresholdMs;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
         /// <summary>True once the pattern resolved and the name address is set.</summary>
         public bool MemoryReaderActive
         {
@@ -297,6 +343,18 @@ namespace StorySync.Client
                     {
                         _wasSkipped = true; // latch: the flag may reset after the end
                     }
+                    // v4.3 — watchdog tracking: the time advancing
+                    // resets the stall clock; a time that never moves
+                    // (e.g. stuck at 0 from the first tick) lets it run.
+                    if (_lastCutsceneTimeMs != _watchdogLastTimeMs)
+                    {
+                        _watchdogLastTimeMs = _lastCutsceneTimeMs;
+                        _watchdogLastAdvanceGameTime = Game.GameTime;
+                    }
+                    if (WatchdogEnabled && !_watchdogStoppedThisScene && IsCutsceneStuck())
+                    {
+                        StopStuckCutscene();
+                    }
                 }
 
                 if (inCutscene == _wasInCutscene)
@@ -352,6 +410,10 @@ namespace StorySync.Client
             _lastName = null;
             _namePending = false;
             _reportedThisScene = false;
+            // v4.3 — watchdog: fresh scene, fresh stall clock.
+            _watchdogLastTimeMs = _startedCutsceneTimeMs;
+            _watchdogLastAdvanceGameTime = Game.GameTime;
+            _watchdogStoppedThisScene = false;
 
             try
             {
@@ -634,6 +696,46 @@ namespace StorySync.Client
         {
             try { return Function.Call<bool>(Hash.WAS_CUTSCENE_SKIPPED); }
             catch (Exception) { return false; }
+        }
+
+        // ------------------------------------------------------------------
+        // v4.3 — stuck-cutscene watchdog (safety net only; see the field
+        // note above). Stops a cutscene whose time has not advanced for
+        // StuckCutsceneThresholdMs and fades the screen back in, so a
+        // game-level stall (Dec 3 run 2: 119 s black) cannot wedge the
+        // join or the screen. Works for ANY cutscene — including one
+        // the local mission script started, not StorySync. Never throws.
+        // ------------------------------------------------------------------
+
+        private void StopStuckCutscene()
+        {
+            _watchdogStoppedThisScene = true;
+            string name = _lastName ?? "(unknown)";
+            Log("CutsceneWatcher: cutscene stuck (time not advancing for "
+                + StuckCutsceneThresholdMs + "ms, name " + name
+                + ") — stopping it and fading the screen back in.");
+            Notify("~y~StorySync:~s~ Cutscene stuck — stopping it.");
+            try
+            {
+                Function.Call(Hash.STOP_CUTSCENE_IMMEDIATELY);
+            }
+            catch (Exception ex)
+            {
+                LogOnce("watchdog-stop", "CutsceneWatcher: STOP_CUTSCENE_IMMEDIATELY failed: " + ex.Message);
+            }
+            try
+            {
+                Function.Call(Hash.DO_SCREEN_FADE_IN, 500);
+            }
+            catch (Exception ex)
+            {
+                LogOnce("watchdog-fade", "CutsceneWatcher: DO_SCREEN_FADE_IN failed: " + ex.Message);
+            }
+            // Reset the stall clock so a cutscene that restarts (or a
+            // second scene) gets a fresh 10 s before the watchdog
+            // fires again; _wasInCutscene flips false on the next
+            // Tick once the stop takes effect.
+            _watchdogLastAdvanceGameTime = Game.GameTime;
         }
 
         // ------------------------------------------------------------------

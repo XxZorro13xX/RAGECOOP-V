@@ -226,6 +226,34 @@ namespace StorySync.Client
         // reports, so a non-host's detection is ignored server-side.
         public bool ParallelMode { get; set; }
 
+        // v4.3 — stuck-cutscene watchdog (safety net; see
+        // CutsceneWatcher). Enabled by MissionSyncClient while on a
+        // server. Delegates to the watcher, which owns the stall
+        // tracking and the stop + fade-in.
+        public bool WatchdogEnabled
+        {
+            get { return _watcher != null && _watcher.WatchdogEnabled; }
+            set { if (_watcher != null) { _watcher.WatchdogEnabled = value; } }
+        }
+
+        /// <summary>
+        /// v4.3 — true when a cutscene is active and its time has not
+        /// advanced for at least CutsceneWatcher.StuckCutsceneThresholdMs.
+        /// The parallel client uses this to stop waiting on a cutscene
+        /// that is not playing. Never throws.
+        /// </summary>
+        public bool IsCutsceneStuck()
+        {
+            try
+            {
+                return _watcher != null && _watcher.IsCutsceneStuck();
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
         public CutsceneSync(Action<string> log, Func<string> usernameProvider)
         {
             _log = log ?? delegate (string s) { };
@@ -571,49 +599,34 @@ namespace StorySync.Client
 
         private void HandleBroadcast(string cutsceneName, string protagonist, Vector3 origin, int durationMs)
         {
-            // v4: parallel mode — the local mission instance is also
-            // playing this cutscene. Do NOT auto-play the broadcast on
-            // top of it: the two instances play their own cutscenes
-            // concurrently (see the ParallelMode note above). The local
-            // cutscene name comes from the watcher (LastDetectedName);
-            // when it is unknown, any active local cutscene suppresses
-            // auto-play — playing a second cutscene over an active one
-            // is worse than skipping a broadcast. When the names are
-            // known and DIFFER, fall through to the v2 behaviour (the
-            // host is in a different scene than this instance).
+            // v4.3 — parallel mode: NEVER auto-play a broadcast and
+            // NEVER touch the cutscene system (no AbandonCurrent, no
+            // REQUEST_CUTSCENE). The parallel model is "each instance
+            // plays its own cutscene" — the non-host's local instance
+            // is playing (or about to play) this same scene, so
+            // auto-play is always wrong here, and AbandonCurrent's
+            // REMOVE_CUTSCENE can corrupt a local cutscene that is
+            // just starting. ROOT CAUSE (Dec 3 test 3 run 2): the
+            // broadcast arrived the SAME TICK the rig's tonya_mcs_1
+            // started, so the old IsCutsceneActive suppression check
+            // read false and the flow fell through to AbandonCurrent
+            // (a no-op that time only because CutsceneSync happened
+            // to be Idle — had it been Loading, REMOVE_CUTSCENE would
+            // have run against the just-starting local scene). The
+            // old "different name falls through to v2 auto-play" was
+            // a ghost-mode holdover: in parallel mode the instances
+            // play the same mission, so a differing name means the
+            // instances have diverged, and interrupting the local
+            // scene to play the host's is still wrong. Log + notify
+            // only; the local instance's own cutscene is the show.
             if (ParallelMode)
             {
-                bool localCutsceneActive = false;
-                try
-                {
-                    localCutsceneActive = Game.IsCutsceneActive;
-                }
-                catch (Exception)
-                {
-                    // Best effort; a failed read does not suppress the broadcast.
-                }
-                if (localCutsceneActive)
-                {
-                    string localName = "";
-                    try
-                    {
-                        localName = _watcher != null ? _watcher.LastDetectedName : "";
-                    }
-                    catch (Exception)
-                    {
-                        // Best effort.
-                    }
-                    bool sameOrUnknown = string.IsNullOrEmpty(localName)
-                        || string.IsNullOrEmpty(cutsceneName)
-                        || string.Equals(localName, cutsceneName, StringComparison.Ordinal);
-                    if (sameOrUnknown)
-                    {
-                        Log("CutsceneSync: parallel mode — local instance is already playing a cutscene"
-                            + (string.IsNullOrEmpty(localName) ? " (name unknown)" : " (" + localName + ")")
-                            + "; not auto-playing broadcast " + cutsceneName + ".");
-                        return;
-                    }
-                }
+                Log("CutsceneSync: parallel mode — host is in a cutscene"
+                    + (string.IsNullOrEmpty(cutsceneName) ? " (name unknown)" : " (" + cutsceneName + ")")
+                    + "; not auto-playing (local instance plays its own).");
+                Notify("~y~StorySync:~s~ Host is in a cutscene"
+                    + (string.IsNullOrEmpty(cutsceneName) ? " (name unknown)." : " (" + cutsceneName + ")."));
+                return;
             }
 
             // A new broadcast supersedes whatever was pending: a Go

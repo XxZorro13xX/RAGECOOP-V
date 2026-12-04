@@ -82,9 +82,13 @@ namespace StorySync.Client
         private const float SlotSpacingM = 7f;
 
         // Lateral offset from the road centreline toward the curb,
-        // on the right-hand side (right-hand traffic). Puts the car
-        // at the roadside instead of in the middle of the lane.
-        private const float CurbOffsetM = 2.5f;
+        // on the house side (see ComputeSlotPosition). v4.3: was
+        // 2.5 m, which left the car IN the lane (Dec 3 test 3: both
+        // cars at Y≈-1460, mid-road, road centreline Y≈-1462). A
+        // two-lane road is ~7 m wide, so the centreline-to-curb is
+        // ~3.5 m; a parked car centre at 4.5 m puts its road-side
+        // edge at the curb and the car fully off the road.
+        private const float CurbOffsetM = 4.5f;
 
         // How long after a protagonist first appears (connect or
         // character switch) to wait before running the pass, so the
@@ -118,6 +122,7 @@ namespace StorySync.Client
         private readonly HashSet<string> _loggedOnce = new HashSet<string>();
 
         private int _slot; // server-assigned parking slot, default 0 (host)
+        private bool _slotAssigned; // SetSlot has run (else _slot 0 is just the default, not "host")
         private bool _stopped;
 
         // Protagonists that already had their one parking pass this
@@ -165,6 +170,7 @@ namespace StorySync.Client
         public void SetSlot(int slot)
         {
             _slot = slot < 0 ? 0 : slot;
+            _slotAssigned = true;
             Log("SpawnParking: parking slot set to " + _slot + ".");
         }
 
@@ -373,6 +379,19 @@ namespace StorySync.Client
 
         private void RunParkingPass(PedHash protagonist, Ped character)
         {
+            // v4.3 — NEW RULE (Cole, Dec 3): do NOT teleport or move
+            // the host's car. The host is slot 0; only park non-host
+            // (joining) players' cars. The host's car stays in the
+            // driveway where it spawned. This also sidesteps the
+            // host-car despawn (run 2: the host's car despawned ~65 s
+            // after parking and the safety net had to respawn it).
+            // _slotAssigned guards the default: until SetSlot runs,
+            // _slot is 0 by default, which must NOT be read as "host".
+            if (_slotAssigned && _slot == 0)
+            {
+                LogOnce("host-skip", "SpawnParking: host (slot 0) — car stays in the driveway, not parked.");
+                return;
+            }
             Vector3 playerPos;
             try
             {
@@ -496,7 +515,7 @@ namespace StorySync.Client
                 return;
             }
 
-            Vector3 slotPos = ComputeSlotPosition(roadPos, roadHeading, _slot);
+            Vector3 slotPos = ComputeSlotPosition(roadPos, roadHeading, _slot, playerPos);
             if (slotPos.DistanceTo(playerPos) > MaxSlotDistanceM)
             {
                 Log("SpawnParking: computed slot " + slotPos + " is "
@@ -952,15 +971,31 @@ namespace StorySync.Client
         /// (-sin h, cos h)): forward is (-sin h, cos h, 0) and the
         /// right-hand side is (cos h, sin h, 0). At h = 0 (facing
         /// north / +Y) right is +X (east) — correct.
+        /// v4.3: the lateral direction is TOWARD THE HOUSE, not a
+        /// fixed "right" — the road node's heading decides which way
+        /// "right" points, and in Dec 3 test 3 it pointed away from
+        /// the house, so the 2.5 m offset put the cars mid-road.
+        /// houseSidePos is the player's position (the player spawns
+        /// at the house, so the house is on the player's side of the
+        /// road); the lateral vector is flipped when it points away
+        /// from the player. Combined with CurbOffsetM = 4.5 m, the
+        /// car lands at the curb in front of the house.
         /// </summary>
-        private static Vector3 ComputeSlotPosition(Vector3 roadPos, float roadHeadingDeg, int slot)
+        private static Vector3 ComputeSlotPosition(Vector3 roadPos, float roadHeadingDeg, int slot, Vector3 houseSidePos)
         {
             float rad = roadHeadingDeg * (float)Math.PI / 180f;
             float sin = (float)Math.Sin(rad);
             float cos = (float)Math.Cos(rad);
             Vector3 forward = new Vector3(-sin, cos, 0f);
             Vector3 right = new Vector3(cos, sin, 0f);
-            Vector3 slotPos = roadPos + forward * (slot * SlotSpacingM) + right * CurbOffsetM;
+            Vector3 toHouse = houseSidePos - roadPos;
+            toHouse.Z = 0f;
+            Vector3 lateral = right;
+            if (toHouse.LengthSquared() > 0.01f && Vector3.Dot(toHouse, right) < 0f)
+            {
+                lateral = -right; // "right" points away from the house — flip it
+            }
+            Vector3 slotPos = roadPos + forward * (slot * SlotSpacingM) + lateral * CurbOffsetM;
             slotPos.Z = roadPos.Z; // node Z is the road surface
             return slotPos;
         }

@@ -356,6 +356,18 @@ namespace StorySync
         //   (string username, int missionId, int carChoice)
         //   carChoice is the RAW Global_98895 value for armenian1 (the
         //   exact values are UNVERIFIED in-game — see MissionProfiles.cs).
+        // ProgressFlag (client -> server; server relays the SAME payload
+        //   to the other clients) — v4.3:
+        //   (string username, int missionId, int flagId, int value)
+        //   flagId is one of the ProgressFlag* constants below; value
+        //   is 0/1. The host reports a mission-PROGRESS condition (e.g.
+        //   "I am in the tow truck"); the director relays it unchanged;
+        //   a non-host REPLICATES THE CONDITION in its own game (warps
+        //   its player / Tonya into its local tow truck, attaches the
+        //   car) — it does NOT write a flag, because the stage variable
+        //   is a script local (tonya1 iLocal_3335 in func_560) and is
+        //   not writable from SHVDN. See ParallelMissionClient.
+        //   Only tonya1 uses it today (flags 1-3); the wire is generic.
         // CheckpointResync (server -> ONE client):
         //   (string targetUsername, int missionId, int checkpointIndex)
         //   targetUsername is the recipient's own username, so the client
@@ -391,6 +403,7 @@ namespace StorySync
         public const string StageUpdateName = "StorySync.StageUpdate";
         public const string MissionFailedName = "StorySync.MissionFailed";
         public const string CarChoiceName = "StorySync.CarChoice";
+        public const string ProgressFlagName = "StorySync.ProgressFlag"; // v4.3
 
         // ---- Server -> Client (v4) ----
         public const string CheckpointResyncName = "StorySync.CheckpointResync";
@@ -398,7 +411,15 @@ namespace StorySync
         public static readonly int StageUpdate = CustomEvents.Hash(StageUpdateName);
         public static readonly int MissionFailed = CustomEvents.Hash(MissionFailedName);
         public static readonly int CarChoice = CustomEvents.Hash(CarChoiceName);
+        public static readonly int ProgressFlag = CustomEvents.Hash(ProgressFlagName); // v4.3
         public static readonly int CheckpointResync = CustomEvents.Hash(CheckpointResyncName);
+
+        // v4.3: progress-flag ids (ProgressFlag arg 2). The host reports
+        // a mission-progress CONDITION; the non-host replicates the
+        // condition in its own game (the stage is a script local).
+        public const int ProgressFlagInTowTruck = 1;    // player is in the tow truck
+        public const int ProgressFlagTonyaInTruck = 2;  // Tonya is in the tow truck
+        public const int ProgressFlagCarAttached = 3;   // a car is attached to the tow truck
 
         // v4: parallel-capable flag values (MissionStartRequest arg 6 /
         // MissionStarted arg 6). Convenience constants only — the wire

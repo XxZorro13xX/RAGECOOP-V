@@ -196,6 +196,53 @@ namespace StorySync.Server
             }
         }
 
+        // v4.3 — progress-flag relay: the host reports a mission
+        // progress CONDITION (e.g. "I am in the tow truck"); the
+        // director relays it unchanged to the other clients, which
+        // replicate the condition in their own game (the stage is a
+        // script local and cannot be written). Relay is unconditional
+        // within an active mission — no authority check beyond "the
+        // sender is in this mission" (the client only sends its own
+        // conditions, and a stale flag is harmless: the receiver
+        // re-checks its local condition before applying).
+        private void OnProgressFlag(CustomEventReceivedArgs e)
+        {
+            try
+            {
+                if (e == null || e.Client == null)
+                {
+                    return;
+                }
+
+                string username;
+                if (!StorySyncEvents.TryGetString(e.Args, 0, out username) || string.IsNullOrEmpty(username))
+                {
+                    username = e.Client.Username ?? "Unknown";
+                }
+                int missionId = StorySyncEvents.MissionIdUnknown;
+                int flagId = 0;
+                int value = 0;
+                StorySyncEvents.TryGetInt(e.Args, 1, out missionId);
+                StorySyncEvents.TryGetInt(e.Args, 2, out flagId);
+                StorySyncEvents.TryGetInt(e.Args, 3, out value);
+
+                lock (_lock)
+                {
+                    if (_state != MissionState.Active)
+                    {
+                        return;
+                    }
+
+                    BroadcastExcept(e.Client, StorySyncEvents.ProgressFlag,
+                        username, missionId, flagId, value);
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger?.Error("StorySync: OnProgressFlag failed: " + ex);
+            }
+        }
+
         private void OnCarChoice(CustomEventReceivedArgs e)
         {
             try

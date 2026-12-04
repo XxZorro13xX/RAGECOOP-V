@@ -104,6 +104,7 @@ namespace StorySync.Client
                 API.RegisterCustomEventHandler(StorySyncEvents.StageUpdate, OnStageUpdate);
                 API.RegisterCustomEventHandler(StorySyncEvents.MissionFailed, OnMissionFailedEvent);
                 API.RegisterCustomEventHandler(StorySyncEvents.CarChoice, OnCarChoice);
+                API.RegisterCustomEventHandler(StorySyncEvents.ProgressFlag, OnProgressFlag); // v4.3
                 API.RegisterCustomEventHandler(StorySyncEvents.CheckpointResync, OnCheckpointResync);
 
                 API.Events.OnTick += OnTick;
@@ -332,6 +333,11 @@ namespace StorySync.Client
                 {
                     if (_cutsceneSync != null)
                     {
+                        // v4.3: stuck-cutscene watchdog (safety net) —
+                        // on while on a server, so a game-level cutscene
+                        // stall is cleared in ~10 s instead of wedging
+                        // the join / screen (Dec 3 run 2: 119 s black).
+                        _cutsceneSync.WatchdogEnabled = true;
                         _cutsceneSync.Tick();
                     }
                 }
@@ -1337,6 +1343,50 @@ namespace StorySync.Client
             catch (Exception ex)
             {
                 LogOnce("missionfailed", "StorySync: OnMissionFailedEvent failed: " + ex);
+            }
+        }
+
+        // v4.3 — progress-flag relayed from the host: replicate the
+        // condition in the local game (see ParallelMissionClient).
+        private void OnProgressFlag(CustomEventReceivedArgs e)
+        {
+            try
+            {
+                string username;
+                int missionId;
+                int flagId;
+                int value;
+                if (e == null || e.Args == null || e.Args.Length < 4
+                    || !StorySyncEvents.TryGetString(e.Args, 0, out username)
+                    || !StorySyncEvents.TryGetInt(e.Args, 1, out missionId)
+                    || !StorySyncEvents.TryGetInt(e.Args, 2, out flagId)
+                    || !StorySyncEvents.TryGetInt(e.Args, 3, out value))
+                {
+                    LogOnce("progressflag-args", "StorySync: ProgressFlag had bad args, ignoring.");
+                    return;
+                }
+                string u = username;
+                int m = missionId;
+                int f = flagId;
+                int v = value;
+                API.QueueAction(() =>
+                {
+                    try
+                    {
+                        if (_parallel != null)
+                        {
+                            _parallel.HandleProgressFlag(u, m, f, v);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        LogOnce("parallel-progressflag", "StorySync: ParallelMissionClient.HandleProgressFlag failed: " + ex);
+                    }
+                });
+            }
+            catch (Exception ex)
+            {
+                LogOnce("progressflag", "StorySync: OnProgressFlag failed: " + ex);
             }
         }
 

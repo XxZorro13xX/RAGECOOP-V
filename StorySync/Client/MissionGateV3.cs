@@ -206,6 +206,32 @@ namespace RageCoop.Client
             }
         }
 
+        /// <summary>
+        /// v4.3 — the interaction / trigger phase: parallel mode is
+        /// active but the local mission has NOT started yet (the
+        /// player is walking up to the trigger / the intro cutscene
+        /// is playing — Game.IsMissionActive flips ~29 s into the
+        /// tonya1 cutscene). During this phase the profile's mission
+        /// peds (Tonya) must NOT be shadowed: the local script
+        /// re-shows her for the interaction, and the gate hiding her
+        /// while the remote match flaps makes her flicker in and out
+        /// (Dec 3 test 3 run 1). Vehicles are unaffected (the tow
+        /// truck is an offset model and never shadowed anyway), and
+        /// ghost mode is unaffected (ParallelActive is false there).
+        /// Never throws.
+        /// </summary>
+        private static bool IsInteractionPhase()
+        {
+            try
+            {
+                return ParallelActive && !LocalMissionActive;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
         // GameTime (Game.GameTime ms) of the last MissionEndedBroadcast,
         // or 0 if no mission has ended since startup.
         private static int _missionEndedGameTime;
@@ -505,6 +531,17 @@ namespace RageCoop.Client
                 {
                     return false;
                 }
+                // v4.3: during the interaction / trigger phase, do NOT
+                // shadow mission peds (Tonya) — the local script
+                // re-shows her for the interaction and the gate hiding
+                // her while the remote match flaps is the flicker
+                // (Dec 3 test 3 run 1). Recorded in _unmatched so the
+                // sweep shadows her once the mission is underway.
+                if (local.IsPed && IsInteractionPhase())
+                {
+                    _unmatched[local.Handle] = local;
+                    return false;
+                }
                 _claimedRemotes.Clear();
                 int matchedRemoteId;
                 MatchDecision decision = TryMatch(local, remotes, out matchedRemoteId);
@@ -600,6 +637,15 @@ namespace RageCoop.Client
                         Unshadow(handle, entity);
                         continue;
                     }
+                    // v4.3: a ped shadowed before the interaction phase
+                    // (or while the mission flag was off) is un-hidden
+                    // during the phase — the local script needs her
+                    // visible for the interaction (Tonya flicker fix).
+                    if (entry.IsPed && IsInteractionPhase())
+                    {
+                        Unshadow(handle, entity);
+                        continue;
+                    }
                     // v4: parallel mode — an offset-model vehicle that
                     // was shadowed BEFORE parallel mode activated (or
                     // before its profile was known) is un-hidden now: it
@@ -678,6 +724,15 @@ namespace RageCoop.Client
                         if (IsParallelOffsetModel(local.ModelHash))
                         {
                             _unmatched.Remove(handle);
+                            continue;
+                        }
+                        // v4.3: a ped in the unmatched set is not
+                        // re-shadowed during the interaction / trigger
+                        // phase (Tonya flicker fix) — it stays in the
+                        // set and the next sweep after the mission
+                        // starts shadows it.
+                        if (local.IsPed && IsInteractionPhase())
+                        {
                             continue;
                         }
                         int matchedRemoteId;

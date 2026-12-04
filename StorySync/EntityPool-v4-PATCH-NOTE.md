@@ -176,3 +176,34 @@ above): `RageCoop.Client.dll` cannot be built on this Linux VM.
 The first Windows build of `RageCoop.Client.dll` must confirm these
 three sites compile. Do NOT claim they compile until that build
 passes.
+
+## 7. v4.3 addendum — remote offset-model vehicles have no visible entity (2026-12-03)
+
+Not an EntityPool change — it lives in
+`RageCoop.Client/Sync/Entities/Vehicle/SyncedVehicle.cs`
+(`Update()`), recorded here because it is the same parallel-mode
+duplication problem the gate sites above address. Dec 3 test 3 run 1:
+the rig saw a SECOND tow truck at the impound — his local one
+(offset 5 m, which he drives) plus the host's synced one. The
+local tow truck is an offset model, so the gate never shadows it;
+the remote one is a normal synced vehicle, so `Update()` created
+a `MainVehicle` for it. Fix: `Update()` returns early (no
+`MainVehicle` created, no `DisplayVehicle()`) for a REMOTE vehicle
+(`!IsLocal`) whose model is a parallel offset model
+(`MissionGateV3.IsParallelOffsetModel(Model.Hash)`). The
+`SyncedVehicle` stays in the pool (position updates still flow, so
+the gate's remote snapshots still see it). If a `MainVehicle` was
+already created (e.g. before parallel mode activated) it is hidden
+(`IsVisible = false`) and restored when the filter stops applying
+(new `_parallelOffsetHidden` flag). Symmetric both directions
+(also hides the rig's truck on the host; applies to armenian1's
+offset cars). KNOWN LIMITATION: the attached target car is still
+synced (vehicle sync carries no attachment parent), so the host's
+towed car may still be visible on the rig behind the hidden truck.
+
+**REVIEW-VERIFIED ONLY — NOT COMPILED** (same as the v4 / v4.2
+edits above): `RageCoop.Client.dll` cannot be built on this Linux
+VM. The first Windows build of `RageCoop.Client.dll` must confirm
+this compiles. Do NOT claim it compiles until that build passes.
+Windows gate: PARALLEL-MODE.md §5 test D-24 (one tow truck at the
+impound, both machines).

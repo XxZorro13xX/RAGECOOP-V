@@ -12,24 +12,7 @@ Your local clone is behind `main`. Before building anything locally:
 git pull
 ```
 
-Fork head is `7ff6a5b4` (Dec 3, 2026) — StorySync v4.1: five fixes
-from the Dec 3 tonya1 playtest — (1) a non-host local-start guard so
-a mission can only start via the host's relay, never by walking up
-to a trigger alone; (2) the server now writes `RageCoop.Server.log`
-(console AND file); (3) the join teleport waits up to 120 s for the
-intro cutscene (~76 s wall) and fades the screen back in at once if
-abandoned — no more black screen; (4) the SaveGuard backup runs on
-connect, before any mission trigger can fire; (5) intro cutscenes
-now report and broadcast even though they start before the mission
-flag goes true. See `StorySync/PARALLEL-MODE.md` for the wire, the
-profiles, and the D-1–D-15 Windows test list. Windows gate for v4.1:
-D-11–D-15 in `StorySync/PARALLEL-MODE.md` §5 — run D-11 (walk up to
-Tonya alone as non-host: mission must NOT start locally, host relay
-starts it cleanly), D-12 (backup folder appears on connect), D-13
-(no black screen on join during the intro cutscene), D-14 (intro
-broadcast), D-15 (server log file exists) before D-9.
-
-**StorySync v4.2 (staged as fork-push20, not yet pushed):** four fixes
+Fork head is `3385fdd` (Dec 3, 2026) — StorySync v4.2: four fixes
 from the Dec 3 tonya1 test 2 — the rig crashed at 20:14:19, the exact
 tick the intro cutscene ended (last rig log line is the join
 teleport), and its car vanished from the street slot at spawn. (1)
@@ -56,6 +39,56 @@ tonya1 after the join), D-18 (parked car still at its street slot a
 few seconds after the rig spawns in, before any mission, and again
 after the tonya1 intro; also check `DisableTraffic` in the rig's
 `RageCoop.Client.Settings.xml`).
+
+**StorySync v4.3 (staged as fork-push21, not yet pushed — NIGHTLY):**
+seven items from the Dec 3 tonya1 test 3 runs plus Cole's direction
+(Dec 3 ~21:26 CST) that the stuck-cutscene watchdog is a safety net
+ONLY — the seamless start must be locked down before this build
+launches. Run 1 (rig-first, v4.2): NO crash, mission played ~4.5 min
+to the impound, both ended passedState 0 — a QUIT artifact (Cole
+shut both rigs off mid-mission at the tow-truck stage), NOT a
+genuine fail; the pass/fail inference is UNCHANGED. Run 2
+(host-first, v4.2): the rig's `tonya_mcs_1` froze at
+`cutsceneTimeMs=0` for 119 s and the screen stayed black — a
+game-level cutscene-system stall (the broadcast is notify-only and
+the join is 15 s later, so neither caused it; the mission script
+itself advanced past the cutscene — the impound blip appeared at
+21:16:23), but the StorySync bug was that the join WAITED on the
+stuck cutscene (the adopt check had no cutscene signal and sat
+after the cutscene wait, so the join wedged for the full 120 s and
+the fade-in never ran). (1) Seamless start, model (b) — both
+trigger locally: the adopt gains a cutscene signal (a cutscene
+active near the profile's trigger = the local instance is
+running), the adopt check runs BEFORE the cutscene wait, and the
+join never fades out over a cutscene. (2) Broadcast race closed:
+in parallel mode `HandleBroadcast` never auto-plays and never
+calls `AbandonCurrent` (log + notify only). (3) Stuck-cutscene
+watchdog — safety net only: a cutscene whose time has not advanced
+for 10 s is stopped and the screen faded back in. (4) Tonya
+flicker: the gate does not shadow mission peds during the
+interaction / trigger phase (before the mission flag flips). (5)
+Parked cars at the curb: curb offset 2.5 m → 4.5 m and the lateral
+direction is now toward the house, not a fixed "right". (6) Do NOT
+move the host's car: the parking pass skips the host (slot 0) —
+only non-host cars are parked; the host's car stays in the
+driveway. Despawn note: the mission-entity flag is NOT a
+guarantee (run 2: the host's car despawned at ~65 s despite the
+flag; the re-check / respawn net saved it). (7) Duplicate tow
+truck: a remote offset-model vehicle gets no visible entity (the
+rig sees only his own tow truck at the impound). (8)
+Progress-flag relay: the host's "wait for Tonya" condition is
+relayed and the non-host replicates it (warps its player / Tonya
+into its local tow truck, attaches the nearest mission car) —
+condition-replication, not a flag write (the stage is a script
+local). Windows gate for this batch: D-19–D-26 in
+`StorySync/PARALLEL-MODE.md` §5, run before D-9 — D-19
+(host-first seamless start, the run-2 order), D-20 (rig-first,
+regression), D-21 (watchdog, opportunistic), D-22 (Tonya
+flicker), D-23 (cars at the curb + host car not moved), D-24
+(one tow truck), D-25 (progress-flag relay), D-26 (host-car
+despawn note). **v4.3 is a NIGHTLY** — it needs the two workflow
+drafts committed via GitHub Desktop before the push, or it lands
+on Legacy a third time.
 
 ## 1. Prerequisites (verified)
 

@@ -145,6 +145,30 @@ namespace StorySync.Client
         // cutscene is unaffected (lands at once).
         private const int PostCutsceneSettleMs = 1500;
 
+        // v4.3 — cutscene adopt radius (metres): when a cutscene is
+        // active and the player is within this distance of the
+        // profile's trigger, the local instance is running (the
+        // player is in the profile's intro cutscene). tonya1: the
+        // intro cutscene stages the player at ~(81,-1479), ~95 m from
+        // Tonya's trigger (-14,-1473); armenian1 stages at Simeon's,
+        // ~0 m from its trigger. 150 m covers both with margin and
+        // is far inside the distance to any other mission's trigger.
+        private const float CutsceneAdoptRadiusM = 150f;
+
+        // v4.3 — progress-flag relay: the non-host warps its player
+        // into its local tow truck only when the player is within
+        // this distance of the truck (else the player drives there
+        // and the warp happens on arrival — the apply retries every
+        // tick while the host flag is set and the local condition is
+        // not met). Tonya is warped regardless of distance (she is
+        // an NPC; the script would make her walk, which is slow).
+        private const float ProgressWarpRadiusM = 100f;
+
+        // v4.3 — progress-flag relay: a car is attached to the local
+        // tow truck only when a mission-flagged vehicle (not the
+        // truck) is within this distance of the truck.
+        private const float ProgressAttachRadiusM = 15f;
+
         // How long after leaving parallel mode the non-host local-start
         // guard stays off (Game.GameTime ms). The just-terminated local
         // instance needs a tick to die; without the cooldown the guard
@@ -325,6 +349,22 @@ namespace StorySync.Client
         // in BeginTeleport.
         private bool _teleportWaitedForCutscene;
         private int _cutsceneEndedGameTime;
+
+        // v4.3 — progress-flag relay (tonya1). The host POLLS its
+        // local conditions and SENDS on change (_progressSent*);
+        // the non-host RECORDS the last received host flags
+        // (_progressHost*) and APPLIES them every tick while the
+        // local condition is not yet met (so a player who drives to
+        // the impound later still catches up). The apply is
+        // condition-replication, not a flag write: the stage is a
+        // script local (tonya1 iLocal_3335) and is not writable.
+        private bool _progressSentInTowTruck;
+        private bool _progressSentTonyaInTruck;
+        private bool _progressSentCarAttached;
+        private bool _progressHostInTowTruck;
+        private bool _progressHostTonyaInTruck;
+        private bool _progressHostCarAttached;
+        private int _tonyaPedModelHash; // ig_tonya model hash for this profile (0 = none)
 
         // Protagonist switch (CutsceneSync discipline).
         private ProtagonistSnapshot _snapshot;
@@ -774,6 +814,7 @@ namespace StorySync.Client
                 ObserveBlips();
                 PollCarChoice();
                 PollMissionOutcome();
+                PollProgressFlags(); // v4.3 — host sends on change; non-host applies
 
                 if (!_amHost)
                 {
@@ -1335,6 +1376,14 @@ namespace StorySync.Client
             _hostCheckpointIndex = StorySyncEvents.CheckpointUnknown;
             _stageLabel = "";
             _lastBlipSignature = null;
+            // v4.3 — progress-flag relay: fresh session, fresh flags.
+            _progressSentInTowTruck = false;
+            _progressSentTonyaInTruck = false;
+            _progressSentCarAttached = false;
+            _progressHostInTowTruck = false;
+            _progressHostTonyaInTruck = false;
+            _progressHostCarAttached = false;
+            _tonyaPedModelHash = 0;
 
             // Offset models (hashed now; the enforcer + the v4 gate read them).
             _offsetModelHashes.Clear();
@@ -1398,6 +1447,12 @@ namespace StorySync.Client
                         else
                         {
                             _allyModelHashes.Add(hash);
+                        }
+                        // v4.3 — progress-flag relay needs Tonya's
+                        // model hash to find her ped (tonya1-5).
+                        if (string.Equals(model, "ig_tonya", StringComparison.OrdinalIgnoreCase))
+                        {
+                            _tonyaPedModelHash = hash;
                         }
                     }
                     catch (Exception ex)
@@ -1482,11 +1537,36 @@ namespace StorySync.Client
             // teleport (Tick) — or at once if the teleport is abandoned.
             _fadeInDone = false;
             _lastRelationshipFixGameTime = 0;
+            // v4.3 — never fade out OVER a cutscene: the cutscene
+            // controls the fade, and a StorySync fade-out on top of it
+            // is not reversed until the teleport lands (Dec 3 run 2:
+            // the join faded out over the stuck cutscene and the
+            // fade-in never ran). When a cutscene is active, show the
+            // banner without the fade (the teleport still waits on the
+            // cutscene, and the watchdog clears a stuck one in ~10 s).
+            bool cutsceneActiveAtJoin = false;
+            try
+            {
+                cutsceneActiveAtJoin = Game.IsCutsceneActive;
+            }
+            catch (Exception)
+            {
+                // Best effort; a failed read means "no cutscene".
+            }
             try
             {
                 if (_party != null)
                 {
-                    _party.JoinParty(_hostName, _hostId, _displayName);
+                    if (cutsceneActiveAtJoin)
+                    {
+                        Log("ParallelMission: a cutscene is active at join — party banner without the fade-out.");
+                        _party.JoinPartyNoFade(_hostName, _hostId, _displayName);
+                        _fadeInDone = true; // no fade-out was issued, nothing to fade in
+                    }
+                    else
+                    {
+                        _party.JoinParty(_hostName, _hostId, _displayName);
+                    }
                 }
             }
             catch (Exception ex)
@@ -1724,6 +1804,522 @@ namespace StorySync.Client
             catch (Exception ex)
             {
                 LogOnce("carchoice", "ParallelMission: HandleCarChoice failed: " + ex.Message);
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // v4.3 — progress-flag relay (tonya1). The host's "wait for
+        // Tonya" prompt is a STAGE, and the stage is a script local
+        // (tonya1 iLocal_3335 in func_560) — not writable from SHVDN.
+        // So the relay replicates CONDITIONS, not the flag: the host
+        // reports "I am in the tow truck" / "Tonya is in the truck" /
+        // "a car is attached"; the non-host makes the same thing true
+        // in its own game (warps its player / Tonya into its local
+        // tow truck, attaches the nearest mission car). The local
+        // script then sees the same conditions and advances its own
+        // stage. The apply retries every tick while the host flag is
+        // set and the local condition is not met, so a player who
+        // drives to the impound later still catches up. Never throws.
+        // ------------------------------------------------------------------
+
+        /// <summary>
+        /// ProgressFlag relayed from the host: record it (the apply
+        /// runs in PollProgressFlags, every tick). Host's own flags
+        /// and flags for another mission are ignored. Never throws.
+        /// </summary>
+        public void HandleProgressFlag(string username, int missionId, int flagId, int value)
+        {
+            try
+            {
+                if (!_parallelJoined || _amHost)
+                {
+                    return;
+                }
+                if (missionId != StorySyncEvents.MissionIdUnknown
+                    && _missionId != StorySyncEvents.MissionIdUnknown
+                    && missionId != _missionId)
+                {
+                    return;
+                }
+                if (value != 0 && value != 1)
+                {
+                    return;
+                }
+                bool v = value == 1;
+                switch (flagId)
+                {
+                    case StorySyncEvents.ProgressFlagInTowTruck:
+                        if (_progressHostInTowTruck != v)
+                        {
+                            _progressHostInTowTruck = v;
+                            Log("ParallelMission: host progress — player in tow truck = " + v + ".");
+                        }
+                        break;
+                    case StorySyncEvents.ProgressFlagTonyaInTruck:
+                        if (_progressHostTonyaInTruck != v)
+                        {
+                            _progressHostTonyaInTruck = v;
+                            Log("ParallelMission: host progress — Tonya in tow truck = " + v + ".");
+                        }
+                        break;
+                    case StorySyncEvents.ProgressFlagCarAttached:
+                        if (_progressHostCarAttached != v)
+                        {
+                            _progressHostCarAttached = v;
+                            Log("ParallelMission: host progress — car attached to tow truck = " + v + ".");
+                        }
+                        break;
+                    default:
+                        LogOnce("progressflag-unknown", "ParallelMission: unknown progress flag id " + flagId + ", ignoring.");
+                        break;
+                }
+            }
+            catch (Exception ex)
+            {
+                LogOnce("progressflag", "ParallelMission: HandleProgressFlag failed: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// Per-tick progress-flag driver (called from Tick while
+        /// parallel-joined). Host: poll the local conditions and
+        /// send on change. Non-host: apply the received host flags
+        /// (replicate the conditions). Tonya profiles only — the
+        /// flags need a tow truck (TowTruckX/Y). Never throws.
+        /// </summary>
+        private void PollProgressFlags()
+        {
+            try
+            {
+                if (!_parallelJoined || _profile == null)
+                {
+                    return;
+                }
+                if (_profile.TowTruckX == 0f && _profile.TowTruckY == 0f)
+                {
+                    return; // no tow truck in this profile (armenian1)
+                }
+                if (_amHost)
+                {
+                    // Find the truck once; the three conditions all
+                    // read off it (a scan per condition would be
+                    // three full vehicle sweeps per tick).
+                    Vehicle truck = FindLocalTowTruck();
+                    bool inTruck = truck != null && IsPlayerInTowTruck(truck);
+                    if (inTruck != _progressSentInTowTruck)
+                    {
+                        _progressSentInTowTruck = inTruck;
+                        SendProgressFlag(StorySyncEvents.ProgressFlagInTowTruck, inTruck ? 1 : 0);
+                    }
+                    bool tonyaIn = truck != null && IsTonyaInTruck(truck);
+                    if (tonyaIn != _progressSentTonyaInTruck)
+                    {
+                        _progressSentTonyaInTruck = tonyaIn;
+                        SendProgressFlag(StorySyncEvents.ProgressFlagTonyaInTruck, tonyaIn ? 1 : 0);
+                    }
+                    bool attached = truck != null && IsCarAttachedToTowTruck(truck);
+                    if (attached != _progressSentCarAttached)
+                    {
+                        _progressSentCarAttached = attached;
+                        SendProgressFlag(StorySyncEvents.ProgressFlagCarAttached, attached ? 1 : 0);
+                    }
+                }
+                else
+                {
+                    ApplyProgressFlags();
+                }
+            }
+            catch (Exception ex)
+            {
+                LogOnce("progress-poll", "ParallelMission: PollProgressFlags failed: " + ex.Message);
+            }
+        }
+
+        private void SendProgressFlag(int flagId, int value)
+        {
+            try
+            {
+                API.SendCustomEvent(StorySyncEvents.ProgressFlag, Username(), _missionId, flagId, value);
+                Log("ParallelMission: sent progress flag " + flagId + " = " + value + ".");
+            }
+            catch (Exception ex)
+            {
+                LogOnce("progress-send", "ParallelMission: sending progress flag failed: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// Non-host: replicate the host's progress conditions in the
+        /// local game. Retries every tick while a host flag is set and
+        /// the local condition is not met. Never throws.
+        /// </summary>
+        private void ApplyProgressFlags()
+        {
+            try
+            {
+                if (!_progressHostInTowTruck && !_progressHostTonyaInTruck && !_progressHostCarAttached)
+                {
+                    return;
+                }
+                Vehicle truck = FindLocalTowTruck();
+                if (truck == null)
+                {
+                    return; // no local tow truck yet — retry next tick
+                }
+                if (_progressHostInTowTruck && !IsPlayerInTowTruck(truck))
+                {
+                    WarpPlayerIntoTowTruck(truck);
+                }
+                if (_progressHostTonyaInTruck && !IsTonyaInTruck(truck))
+                {
+                    WarpTonyaIntoTowTruck(truck);
+                }
+                if (_progressHostCarAttached && !IsCarAttachedToTowTruck(truck))
+                {
+                    AttachNearestCarToTowTruck(truck);
+                }
+            }
+            catch (Exception ex)
+            {
+                LogOnce("progress-apply", "ParallelMission: ApplyProgressFlags failed: " + ex.Message);
+            }
+        }
+
+        private void WarpPlayerIntoTowTruck(Vehicle truck)
+        {
+            try
+            {
+                Ped character = Game.Player != null ? Game.Player.Character : null;
+                if (character == null || !EntityStillExists(character) || truck == null || !EntityStillExists(truck))
+                {
+                    return;
+                }
+                float dist = Vector3.Distance(character.Position, truck.Position);
+                if (dist > ProgressWarpRadiusM)
+                {
+                    // Too far to warp (would be a mystery teleport):
+                    // tell the player to drive to the impound; the
+                    // apply retries when they arrive.
+                    LogOnce("progress-far", "ParallelMission: host is in the tow truck but you are "
+                        + (int)dist + "m away — drive to the impound and you will catch up.");
+                    Notify("~y~StorySync:~s~ The host is in the tow truck — drive to the impound to catch up.");
+                    return;
+                }
+                character.SetIntoVehicle(truck, VehicleSeat.Driver);
+                Log("ParallelMission: host is in the tow truck — warped you into your local tow truck ("
+                    + (int)dist + "m away).");
+                Notify("~g~StorySync:~s~ Caught up — you are in the tow truck, like the host.");
+            }
+            catch (Exception ex)
+            {
+                LogOnce("progress-warp-player", "ParallelMission: warping the player into the tow truck failed: " + ex.Message);
+            }
+        }
+
+        private void WarpTonyaIntoTowTruck(Vehicle truck)
+        {
+            try
+            {
+                Ped tonya = FindTonyaPed();
+                if (tonya == null || truck == null || !EntityStillExists(truck))
+                {
+                    return;
+                }
+                tonya.SetIntoVehicle(truck, VehicleSeat.Passenger);
+                Log("ParallelMission: host's Tonya is in the tow truck — warped your local Tonya in.");
+            }
+            catch (Exception ex)
+            {
+                LogOnce("progress-warp-tonya", "ParallelMission: warping Tonya into the tow truck failed: " + ex.Message);
+            }
+        }
+
+        private void AttachNearestCarToTowTruck(Vehicle truck)
+        {
+            try
+            {
+                if (truck == null || !EntityStillExists(truck))
+                {
+                    return;
+                }
+                Vehicle nearest = null;
+                float nearestDist = ProgressAttachRadiusM;
+                Vehicle[] vehicles = null;
+                try
+                {
+                    vehicles = World.GetAllVehicles();
+                }
+                catch (Exception ex)
+                {
+                    LogOnce("progress-allvehicles", "ParallelMission: World.GetAllVehicles failed: " + ex.Message);
+                    return;
+                }
+                if (vehicles == null)
+                {
+                    return;
+                }
+                foreach (Vehicle v in vehicles)
+                {
+                    try
+                    {
+                        if (v == null || !v.Exists() || v.Handle == truck.Handle)
+                        {
+                            continue;
+                        }
+                        // Tow target: a mission-flagged vehicle that is
+                        // NOT a tow truck (offset model) — you tow cars,
+                        // not tow trucks. The mission's target car is a
+                        // mission entity with a normal car model; random
+                        // traffic and the other tow truck are excluded.
+                        if (_offsetModelHashes.Contains(v.Model.Hash))
+                        {
+                            continue;
+                        }
+                        bool missionEntity = false;
+                        try
+                        {
+                            missionEntity = Function.Call<bool>(Hash.IS_ENTITY_A_MISSION_ENTITY, v.Handle);
+                        }
+                        catch (Exception)
+                        {
+                            // Best effort.
+                        }
+                        if (!missionEntity)
+                        {
+                            continue;
+                        }
+                        float d = Vector3.Distance(v.Position, truck.Position);
+                        if (d < nearestDist)
+                        {
+                            nearestDist = d;
+                            nearest = v;
+                        }
+                    }
+                    catch (Exception)
+                    {
+                        // Best effort per vehicle.
+                    }
+                }
+                if (nearest == null)
+                {
+                    // No mission car near the truck yet — the player
+                    // attaches it manually, or the retry catches it
+                    // when they drive it in.
+                    return;
+                }
+                try
+                {
+                    Function.Call(Hash.ATTACH_VEHICLE_TO_TOW_TRUCK, truck.Handle, nearest.Handle);
+                    Log("ParallelMission: host has a car attached — attached your nearest mission car ("
+                        + nearest.Model + ", " + (int)nearestDist + "m) to your local tow truck.");
+                }
+                catch (Exception ex)
+                {
+                    LogOnce("progress-attach", "ParallelMission: ATTACH_VEHICLE_TO_TOW_TRUCK failed: " + ex.Message);
+                }
+            }
+            catch (Exception ex)
+            {
+                LogOnce("progress-attach2", "ParallelMission: AttachNearestCarToTowTruck failed: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// The local tow truck: a mission-flagged vehicle whose model
+        /// is a profile offset model (towtruck). Null when the script
+        /// has not created it yet. Never throws.
+        /// </summary>
+        private Vehicle FindLocalTowTruck()
+        {
+            try
+            {
+                Vehicle[] vehicles = World.GetAllVehicles();
+                if (vehicles == null)
+                {
+                    return null;
+                }
+                Vehicle best = null;
+                float bestDist = float.MaxValue;
+                Ped character = Game.Player != null ? Game.Player.Character : null;
+                Vector3 refPos = (character != null && EntityStillExists(character))
+                    ? character.Position : Vector3.Zero;
+                foreach (Vehicle v in vehicles)
+                {
+                    try
+                    {
+                        if (v == null || !v.Exists())
+                        {
+                            continue;
+                        }
+                        if (!_offsetModelHashes.Contains(v.Model.Hash))
+                        {
+                            continue;
+                        }
+                        bool missionEntity = false;
+                        try
+                        {
+                            missionEntity = Function.Call<bool>(Hash.IS_ENTITY_A_MISSION_ENTITY, v.Handle);
+                        }
+                        catch (Exception)
+                        {
+                            // Best effort.
+                        }
+                        if (!missionEntity)
+                        {
+                            continue;
+                        }
+                        float d = Vector3.Distance(v.Position, refPos);
+                        if (d < bestDist)
+                        {
+                            bestDist = d;
+                            best = v;
+                        }
+                    }
+                    catch (Exception)
+                    {
+                        // Best effort per vehicle.
+                    }
+                }
+                return best;
+            }
+            catch (Exception ex)
+            {
+                LogOnce("progress-findtruck", "ParallelMission: FindLocalTowTruck failed: " + ex.Message);
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Tonya's ped: a mission-flagged ped with the ig_tonya
+        /// model. Null when she does not exist (yet). Never throws.
+        /// </summary>
+        private Ped FindTonyaPed()
+        {
+            try
+            {
+                if (_tonyaPedModelHash == 0)
+                {
+                    return null;
+                }
+                Ped[] peds = World.GetAllPeds();
+                if (peds == null)
+                {
+                    return null;
+                }
+                foreach (Ped p in peds)
+                {
+                    try
+                    {
+                        if (p == null || !p.Exists())
+                        {
+                            continue;
+                        }
+                        if (p.Model.Hash != _tonyaPedModelHash)
+                        {
+                            continue;
+                        }
+                        bool missionEntity = false;
+                        try
+                        {
+                            missionEntity = Function.Call<bool>(Hash.IS_ENTITY_A_MISSION_ENTITY, p.Handle);
+                        }
+                        catch (Exception)
+                        {
+                            // Best effort.
+                        }
+                        if (missionEntity)
+                        {
+                            return p;
+                        }
+                    }
+                    catch (Exception)
+                    {
+                        // Best effort per ped.
+                    }
+                }
+                return null;
+            }
+            catch (Exception ex)
+            {
+                LogOnce("progress-findtonya", "ParallelMission: FindTonyaPed failed: " + ex.Message);
+                return null;
+            }
+        }
+
+        private bool IsPlayerInTowTruck(Vehicle truck)
+        {
+            try
+            {
+                if (truck == null || !EntityStillExists(truck))
+                {
+                    return false;
+                }
+                Ped character = Game.Player != null ? Game.Player.Character : null;
+                if (character == null || !EntityStillExists(character))
+                {
+                    return false;
+                }
+                Vehicle current = null;
+                try
+                {
+                    current = character.CurrentVehicle;
+                }
+                catch (Exception)
+                {
+                    // Best effort.
+                }
+                return current != null && current.Handle == truck.Handle;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        private bool IsTonyaInTruck(Vehicle truck)
+        {
+            try
+            {
+                if (truck == null || !EntityStillExists(truck))
+                {
+                    return false;
+                }
+                Ped tonya = FindTonyaPed();
+                if (tonya == null)
+                {
+                    return false;
+                }
+                Vehicle current = null;
+                try
+                {
+                    current = tonya.CurrentVehicle;
+                }
+                catch (Exception)
+                {
+                    // Best effort.
+                }
+                return current != null && current.Handle == truck.Handle;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        private bool IsCarAttachedToTowTruck(Vehicle truck)
+        {
+            try
+            {
+                if (truck == null || !EntityStillExists(truck))
+                {
+                    return false;
+                }
+                int attached = Function.Call<int>(Hash.GET_ENTITY_ATTACHED_TO_TOW_TRUCK, truck.Handle);
+                return attached != 0;
+            }
+            catch (Exception)
+            {
+                return false;
             }
         }
 
@@ -2181,6 +2777,27 @@ namespace StorySync.Client
             // A failed/abandoned teleport never blocks the start: the
             // mission script teleports the player itself at stage 0.
             // Mark done on every exit path so _startPending can proceed.
+            // v4.3 — adopt BEFORE the cutscene wait (seamless start):
+            // if the profile's script is already running locally (it
+            // started after the join began, or the EnterParallelMode
+            // check missed it — including via the cutscene signal,
+            // which fires while the intro cutscene is playing), adopt
+            // it and skip the teleport — the player is already at the
+            // mission; yanking them mid-mission is what the Dec 3
+            // test 2 crash followed. In v4.2 this check sat AFTER the
+            // cutscene wait, so it was unreachable while a cutscene
+            // was active (Dec 3 run 2: the join waited on the stuck
+            // cutscene for the full 120 s and never adopted).
+            if (IsProfileScriptRunningLocally(_localScript))
+            {
+                _teleportPending = false;
+                _teleportDone = true;
+                AdoptLocalInstance(_localScript);
+                Log("ParallelMission: already in '" + _displayName
+                    + "' — join teleport skipped (player is already in the mission).");
+                return;
+            }
+
             bool cutsceneActive = false;
             try
             {
@@ -2192,51 +2809,63 @@ namespace StorySync.Client
             }
             if (cutsceneActive)
             {
-                // v4.2 — this teleport is waiting out a cutscene; the
-                // settle clock (below) starts when it ends. Reset the
-                // end time here so a second cutscene gets a fresh
-                // settle instead of reusing the first one's.
-                _teleportWaitedForCutscene = true;
-                _cutsceneEndedGameTime = 0;
-                if (ElapsedMs(Game.GameTime, _teleportStartedGameTime) >= TeleportRetryTimeoutMs)
+                // v4.3 — a cutscene that is not ADVANCING is stuck,
+                // not playing: do not wait on it. The watchdog
+                // (CutsceneWatcher) stops it in ~10 s; if it has
+                // already crossed the threshold, proceed with the
+                // join now instead of waiting the full 120 s timeout
+                // (Dec 3 run 2: the join waited 119 s on a cutscene
+                // whose time never moved). A stuck cutscene never
+                // really played, so there is no post-cutscene setup
+                // to settle for — clear the waited flag.
+                bool stuck = false;
+                try
                 {
-                    _teleportPending = false;
-                    _teleportDone = true;
-                    Log("ParallelMission: cutscene never ended — join teleport abandoned (the mission script places the player).");
-                    // v4.1: the join faded the screen out — fade back in
-                    // NOW, in this same tick, instead of relying on
-                    // Tick's fade-in block (the Dec 3 playtest left the
-                    // screen black here). Tick still retries after the
-                    // cutscene ends if this fade is swallowed by it.
-                    try
+                    stuck = _cutsceneSync != null && _cutsceneSync.IsCutsceneStuck();
+                }
+                catch (Exception)
+                {
+                    // Best effort.
+                }
+                if (stuck)
+                {
+                    Log("ParallelMission: cutscene is stuck (time not advancing) — not waiting on it, proceeding with the join.");
+                    _teleportWaitedForCutscene = false;
+                    _cutsceneEndedGameTime = 0;
+                    // Fall through to the teleport below.
+                }
+                else
+                {
+                    // v4.2 — this teleport is waiting out a cutscene; the
+                    // settle clock (below) starts when it ends. Reset the
+                    // end time here so a second cutscene gets a fresh
+                    // settle instead of reusing the first one's.
+                    _teleportWaitedForCutscene = true;
+                    _cutsceneEndedGameTime = 0;
+                    if (ElapsedMs(Game.GameTime, _teleportStartedGameTime) >= TeleportRetryTimeoutMs)
                     {
-                        if (_party != null)
+                        _teleportPending = false;
+                        _teleportDone = true;
+                        Log("ParallelMission: cutscene never ended — join teleport abandoned (the mission script places the player).");
+                        // v4.1: the join faded the screen out — fade back in
+                        // NOW, in this same tick, instead of relying on
+                        // Tick's fade-in block (the Dec 3 playtest left the
+                        // screen black here). Tick still retries after the
+                        // cutscene ends if this fade is swallowed by it.
+                        try
                         {
-                            _party.FadeIn();
+                            if (_party != null)
+                            {
+                                _party.FadeIn();
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            LogOnce("party-fadein-abandon", "ParallelMission: party FadeIn on teleport abandon failed: " + ex.Message);
                         }
                     }
-                    catch (Exception ex)
-                    {
-                        LogOnce("party-fadein-abandon", "ParallelMission: party FadeIn on teleport abandon failed: " + ex.Message);
-                    }
+                    return;
                 }
-                return;
-            }
-
-            // v4.2 — adopt before moving: if the profile's script is
-            // already running locally (it started after the join
-            // began, or the EnterParallelMode check missed it), adopt
-            // it and skip the teleport — the player is already at
-            // the mission; yanking them mid-mission is what the
-            // Dec 3 test 2 crash followed.
-            if (IsProfileScriptRunningLocally(_localScript))
-            {
-                _teleportPending = false;
-                _teleportDone = true;
-                AdoptLocalInstance(_localScript);
-                Log("ParallelMission: already in '" + _displayName
-                    + "' — join teleport skipped (player is already in the mission).");
-                return;
             }
 
             // v4.2 — settle: if this teleport waited out a cutscene,
@@ -2423,9 +3052,65 @@ namespace StorySync.Client
                 // A different profile is running — it explains the flag.
                 return false;
             }
+            // v4.3 — cutscene signal (the seamless-start fix, Dec 3
+            // test 3 run 2): a cutscene active while the player is
+            // near this profile's trigger means the local instance is
+            // already running — the player walked up to the trigger
+            // and the mission's intro cutscene started, but the
+            // thread-count native has not caught up yet (it lags
+            // 16-18 s during cutscenes, and in run 2 the join arrived
+            // at 15 s, before it could fire). Without this signal the
+            // join takes the normal path (fade-out + switch +
+            // teleport) over a cutscene that is already playing, and
+            // the teleport then waits on that cutscene for the full
+            // 120 s timeout. tonya1: the intro cutscene stages the
+            // player at ~(81,-1479), ~95 m from Tonya's trigger.
+            // tonya3/4 have no map trigger (0,0,0) and no cutscene,
+            // so the signal does not apply to them.
+            if (IsProfileCutsceneActiveLocally(scriptName))
+            {
+                return true;
+            }
             try
             {
                 return Game.IsMissionActive;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// v4.3 — true when a cutscene is active and the player is
+        /// within CutsceneAdoptRadiusM of the profile's trigger: the
+        /// local instance of this profile is running (in its intro
+        /// cutscene). The cutscene's staging position is the player's
+        /// position during the cutscene (the script teleports the
+        /// player there), so the current player position is the
+        /// signal. Never throws.
+        /// </summary>
+        private bool IsProfileCutsceneActiveLocally(string scriptName)
+        {
+            try
+            {
+                if (!Game.IsCutsceneActive)
+                {
+                    return false;
+                }
+                MissionProfile profile = MissionProfiles.ByScript(scriptName);
+                if (profile == null || (profile.TriggerX == 0f && profile.TriggerY == 0f))
+                {
+                    return false; // no map trigger (tonya3/4) — no signal
+                }
+                Ped character = Game.Player != null ? Game.Player.Character : null;
+                if (character == null || !EntityStillExists(character))
+                {
+                    return false;
+                }
+                Vector3 trigger = new Vector3(profile.TriggerX, profile.TriggerY, profile.TriggerZ);
+                float dist = Vector3.Distance(character.Position, trigger);
+                return dist <= CutsceneAdoptRadiusM;
             }
             catch (Exception)
             {
